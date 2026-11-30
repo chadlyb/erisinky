@@ -1,0 +1,90 @@
+# Ideas
+
+Everything considered but not (yet) chosen, with its evidence, and what was ruled out, so it isn't tried twice. Chosen work is in [TODO.md](TODO.md) (engine) and [inkserve/TODO.md](inkserve/TODO.md) (server). When an idea is picked, move it there; when it's done or dropped, move it to the last sections with the result.
+
+Numbers marked *ours* were measured here (40-core M5 Max, 2026-11-29, `native-q8rest-o6` unless noted). Others are their authors' claims, mostly on other hardware; none of those were reproduced.
+
+## Sources
+
+| Short name | What | Reviewed (2026-11-29/30) |
+|---|---|---|
+| erisinky | [Eriskii/erisinky](https://github.com/Eriskii/erisinky) `main` at `4be5bed`, pull requests 3 and 4 | diffs, README |
+| inkling-ikv | [write-up](https://eriskii.net/research/inkling-ikv), [code](https://github.com/Eriskii/inkling-ikv) | write-up only |
+| inky | [robotgamedevelopers/inky](https://github.com/robotgamedevelopers/inky) | docs, selected commits, benchmarked |
+| chrispatil | [inkling-2-mini-metal-kernel-tuning](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning) (Strata, M3 Max) | README |
+| inky-lambda | [antstanley/inky-lambda](https://github.com/antstanley/inky-lambda) (CUDA) | docs |
+| inkling-server | [kjaanson/inkling-server](https://github.com/kjaanson/inkling-server) (M1 Pro) | docs |
+| inkspren | [orual/inkspren](https://github.com/orual/inkspren) (ROCm) | docs, result files |
+| loopcd-ots | [tchayintr/apple-loopcd-off-the-shelf](https://github.com/tchayintr/apple-loopcd-off-the-shelf), [paper](https://arxiv.org/abs/2610.02185) | README. No license file: don't copy its code |
+
+Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [jasikpark/erisinky](https://github.com/jasikpark/erisinky) (beyond its pull request 4).
+
+## Speed
+
+- **DFlash2 drafter** ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), Apache-2.0, 990 MB). *Measured, not worth porting yet.* Offline (MLX, real taps and sampled text, 48 texts, 8,557 tokens, mostly coding-agent turns, T = 1):
+  - It proposes well: about 2.6–3.5 tokens kept per cycle at depth 3 on most prompts, 2.7–5.9 at depth 7 (one planning prompt: 2.1–2.3).
+  - But checking costs too much here: a verify pass over 2 / 3 / 4 / 6 / 8 tokens takes 17.4 / 20.2 / 23.9 / 33.3 / 41.5 ms at 2K, against 11.1 ms for a plain step (5 and 7 tokens, used below for depth 4 and 6, are interpolated). Projected speed over plain (assuming a 3 ms draft and 1 ms host time, neither measured for DFlash2): 1.09 / 1.11 / 1.05 / 0.98 / 0.87× at depth 2 / 3 / 4 / 5 / 7, and 1.14× with the width chosen by confidence (1.10–1.19× for a 4–2 ms draft). Perfect foresight: 1.54×.
+  - DSpark in the same test, real wall time: 1.06× adaptive, 1.07× always depth 3 (the same projection gave 1.10×, so it is about 3% optimistic). So DFlash2 would add a few percent over DSpark, for a new drafter's kernels.
+  - Its authors' 2–2.7× and inkspren's +27% come from GPUs where a verify pass is relatively cheaper. What would change the verdict: a cheaper verify pass (at T = 4 the experts alone time at 15 ms of its 23.9).
+- **Draft length from confidence** (inkspren: +6.7%, 10 of 10 runs). In the projection above it is worth about 3% over the best fixed depth for DFlash2. DSpark's costs are constants (`COST` in `src/serve.rs`) measured on an M5 Pro; its adaptive mode (95.1 tok/s) is not better than always depth 3 (96.2) here. Costs timed at run time would break "a seed always gives the same reply"; fixed costs per GPU would not.
+- **Split count on other GPUs.** 24 is the best on a 40-core M5 Max (*ours*: +4% / +12% / +27% at 5K / 19K / 54K); every other GPU still uses 8. Sweep `INK_SPLITS` on the M5 Pro (12 and 16 first).
+- **4-bit K/V cache** (inky, erisinky; `--kv4`). inky: 72.9 against 43.0 tok/s for its 8-bit cache at 42K, one stream, M5 Max; mean KL 0.007–0.017. Lossy. In our server benchmark inky's default 4-bit mode was 3–6% slower than its exact mode (*ours*, ~17K). Needs a drift check like `kv8`.
+- **Fuse small decode kernels** (inky `23ca8b2`, chrispatil). *Ours*: mixes, combine, router and controllers take ~2.4 of 11.3 ms per step at 2K. `k_mix` already runs 768 threads at 3 elements each, close to where chrispatil's +4.6% and +2.3% ended. Expect 1–2% per fusion. chrispatil's other gain: score saved states one barrier group earlier (+2.7%).
+- **8-row MoE tile in prefill** (chrispatil): +3.0%, M3 Max. Not checked against our tile sizes.
+- **Interior fast path in prefill attention** (chrispatil, inkspren): skip relative-bias, window and causal checks for blocks fully inside: +0.6% and, at 32K, ~3%.
+- **Split submission** (chrispatil): commit the first dispatches while encoding the rest, +2.5–3.3% there. Probably less here: the GPU-chained loop already keeps a step queued.
+
+## Serving
+
+- **Interleave requests** (inkspren: up to 3, switching at prompt chunks and decode windows; our own suggestion too). Doesn't raise throughput; it cuts waiting. *Ours*: median wait for the first token with 8 agents is 27 s, against 10 s on inky. Parking makes a switch cheap.
+- **Batched decode of 2–8 conversations.** *Ours*, against inky's server at ~17K: we finish first up to 8 agents with 250-token replies and are even at 4 with 1,000-token ones; inky wins from 8 with long replies (1.3× at 8, 1.6× at 16). Porting its lanes isn't attractive (src is ~98,000 lines larger, other attention arithmetic). The verify pass's small-batch kernels are our start. Until then: run inky beside this for swarms of 8 or more with long replies.
+- **Better eviction than LRU.** Agents taking turns is LRU's worst case: 16 agents at 8 GB reuse 32% of their prompts, at 16 GB 73% (*ours*). Evict by what is cheapest to rebuild, or keep shared openings longest.
+- **Smaller parked state.** K/V in 8 bits while parked would halve it, but is not exact.
+- **Regenerate with no prefill** (inkling-server): keep the last logits with a point. Today the last two tokens run again.
+- **A point before the last user message,** for retries and edits (inkling-server's open issue).
+- **Finish and cache a long prompt when the client leaves** (inkling-server), so a retry resumes.
+- **Stream tool-call arguments piece by piece** (inkling-server). Today a call arrives whole.
+- **Keep-alives for non-streaming requests:** leading whitespace in the JSON would work, but fixes the status at 200.
+- **inkserve restarts a failed engine itself** instead of exiting.
+- **Prepare expected file reads while idle** (inkspren): precompute the state after a likely tool result.
+- **GPU top-k candidates for the CPU sampler** (inky `9414320`, inkspren): the exact draw from a short list, so top-k / top-p requests chain. inky's commit wasn't fully tested.
+- **An Anthropic Messages API** (inky, inkspren), for clients that speak only that.
+- **Position-free document cartridges** (inkling-ikv). Digest a file once, paste it at any offset. Approximate: 16–17 of 25 tasks, against 21–25 at full precision; inky and Eris recompute 1,000–2,500 tokens around a paste. 46K tokens in 1.8 s there; a plain prefill is ~13 s here (estimate). Only for large documents read again and again.
+- **Sparse paging** (erisinky, inky, inky-lambda). Dense wins below ~70K by Eris's own table. Only for far longer contexts than agents use here.
+- **Images and PDFs** (inkling-server: the mmproj encoder, 8.4e-3 from llama.cpp's embeddings).
+- **Attention LoRA adapters** (inkling-server): 10–13% slower on an M1 Pro.
+
+## Quality
+
+- **Loop escape** (inkspren): detects repetition in 64 expert channels and briefly silences 16 attention heads. 6 of 9 selected hard problems against 4 without, at the same 16K limit; no measurable speed cost. A small set, picked for being hard. Worth a look if agents get stuck in loops.
+- **LoopCD** (paper; in inky `--loopcd`, off by default; on by default in inkspren as LoopCD-Hidden). loopcd-ots found no significant change even on Ouro, a model trained to loop (−0.3 and +0.5 points). No accuracy result on Inkling found. Costs ~15% decode in inky-lambda (119.6 to 101.8 tok/s). Needs an accuracy test first.
+- **`reasoning_effort: none` still thinks.** Seen once (2026-11-29, `o6`): 30 of 30 tokens were reasoning. Model or server? Compare with the template and llama.cpp.
+- **Check long context against llama.cpp:** logits beyond ~16K, see TODO.
+
+## Safety and tests
+
+- **Last-threadgroup reductions** (erisinky pull request 4, inkling-server). Wrong on M1; correct on M5 in practice. The barrier is in; on GPUs before Apple10 the fused paths should be off (`k_topk`, `k_norm`), as both do. Needed only if someone runs this on an older Mac.
+- **Clamp expert ids** (inkling-server), so a NaN can't read outside the weights.
+- **Apple7–9 prefill** (erisinky pull request 3): 1.2× on an M4 Max. Same condition.
+- **Rust tests that run in CI.** The fork has no CI; `cargo test` covers only `src/prefix.rs`.
+- **An end-to-end case for shared state pages** in `prefix_test.py`: the same tokens once generated and once prefilled. Today only the unit test catches sharing without comparing.
+- **Uncommitted changes in the old checkouts** (`src`, `tune`) that predate this repository: check that all of it is here before deleting them.
+
+## Ruled out
+
+| What | Why |
+|---|---|
+| Vectorized Q6_K unpack in prefill (erisinky) | *Ours*: identical bits, no gain on `o6` or Q4_K_M. 8% slower for one kernel on M1 (inkling-server) |
+| Decode lookup tables and other FP4 unpacking (chrispatil) | A dozen variants, all flat or slower (up to −10%), M3 Max |
+| Tensor-core attention in decode (inky) | About a third of the normal rate at 32–64 lanes; they turned it off |
+| inky's prefill | *Ours* is 1.4× to 2.4× faster at 2K to 54K, same weights |
+| inky's float64 Q8_0 rounding in inkconvert | Could change the drafter's bytes |
+| Scaling the Gumbel noise instead of dividing the logits (inky) | Can change which tokens a seed gives, for no gain |
+| Returning −1 for invalid logits (inky) | The next step, already queued, would embed token −1 |
+| Parallel GPU queues (inkspren) | 5–14% slower |
+| Lanes for 2–3 conversations (inky) | By its own table two lanes total less than one (66 against 73 tok/s) |
+| Erisinky's one-token fix `9378e01` | Covers less than pull request 2, which is merged here |
+
+## Done
+
+2026-11-29/30, all in `inkserve`: the window scratch is zeroed, invalid logits and failed GPU commands stop the reply, control tokens in text stay text, 24 splits on an M5 Max, inkconvert checks, parked conversations, cartridges, shared pages, keep-alives.

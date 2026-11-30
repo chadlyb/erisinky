@@ -1,6 +1,6 @@
 # TODO
 
-Server work. Engine work (kernels, weights, DSpark) is in the repository's [TODO.md](../TODO.md).
+Server work. Engine work (kernels, weights, DSpark) is in the repository's [TODO.md](../TODO.md), ideas not chosen yet in [IDEAS.md](../IDEAS.md).
 
 ## Next
 
@@ -10,8 +10,8 @@ Server work. Engine work (kernels, weights, DSpark) is in the repository's [TODO
 
 ## Later
 
-- **Throughput mode** (DSPARK.md → Serving modes): several conversation slots, so agents waiting on tools don't leave the GPU idle. With DSpark's gain small, this is the bigger lever for parallel agent work.
-- Prefix match on tokens that differ only by retokenization: the live path needs the client's re-render to tokenize exactly as generated. It falls back to the snapshot otherwise.
+- **Throughput mode** (DSPARK.md → Serving modes): several conversations decoding at once. Parked conversations already keep the GPU busy while agents wait on tools; what's left is batching and interleaving (IDEAS.md → Serving).
+- Prefix match on tokens that differ only by retokenization: the live path needs the client's re-render to tokenize exactly as generated. It falls back to a restore point otherwise.
 - Top-k / top-p on the GPU, so those requests chain too (today they take the CPU path).
 
 ## Known issues
