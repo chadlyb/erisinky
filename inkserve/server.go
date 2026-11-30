@@ -233,7 +233,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	parser.Push(true, []byte(tokEnd)) // flush held-back text
-	s.logRequest(res, err, start, parser)
+	s.logRequest(res, err, start, params, parser)
 	if err != nil {
 		writeError(w, &apiError{status: http.StatusInternalServerError, msg: err.Error()})
 		return
@@ -334,7 +334,7 @@ func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatReq
 	})
 	stopAlive() // from here on `started` is this goroutine's alone
 	_ = emit(parser.Push(true, []byte(tokEnd)))
-	s.logRequest(res, err, start, parser)
+	s.logRequest(res, err, start, params, parser)
 	if err == nil && res.Reason == "context" {
 		if started {
 			_ = send(map[string]any{"error": contextError(res, s.Engine.Ctx).body()})
@@ -388,7 +388,8 @@ func keepAlives(idle func() time.Duration, ping func()) (stop func()) {
 	return func() { once.Do(func() { close(quit) }); <-done }
 }
 
-func (s *Server) logRequest(res GenResult, err error, start time.Time, p *Parser) {
+// logRequest writes the request's line. Its fields: README.md → The log.
+func (s *Server) logRequest(res GenResult, err error, start time.Time, g GenParams, p *Parser) {
 	tps := 0.0
 	if res.Gen > 0 {
 		tps = float64(res.GenTokens) / res.Gen.Seconds()
@@ -397,12 +398,26 @@ func (s *Server) logRequest(res GenResult, err error, start time.Time, p *Parser
 	if err != nil {
 		status = "error: " + err.Error()
 	}
-	s.Log.Printf("prompt=%d cached=%d prefill=%.2fs gen=%d think=%d decode=%.1ftok/s tools=%d total=%.1fs end=%s",
+	first := "-"
+	if res.First > 0 {
+		first = fmt.Sprintf("%.2fs", res.First.Seconds())
+	}
+	s.Log.Printf("prompt=%d cached=%d prefill=%.2fs gen=%d think=%d decode=%.1ftok/s tools=%d total=%.1fs "+
+		"open=%d queue=%.2fs wait=%.2fs why=%s first=%s paused=%.2fs lane=%s lanes=%d from=%s free=%s temp=%s top_p=%s top_k=%d end=%s",
 		res.PromptTokens, res.CachedTokens, res.Prefill.Seconds(), res.GenTokens, res.ThinkTokens, tps, len(p.ToolCalls),
-		time.Since(start).Seconds(), status)
+		time.Since(start).Seconds(),
+		res.Open, res.Queue.Seconds(), res.Wait.Seconds(), orDash(res.Why), first, res.Paused.Seconds(), orDash(res.Lane), res.Lanes,
+		orDash(res.From), orDash(res.Free), ftoa(g.Temp), ftoa(g.TopP), g.TopK, status)
 	if p.Malformed > 0 {
 		s.Log.Printf("warning: %d tool-call message(s) did not parse; passed on as text", p.Malformed)
 	}
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func (e *apiError) body() map[string]any {

@@ -57,6 +57,7 @@ Upstream's results are kept: on the test prompts, Q4_K_M's prefill logits have t
 | Cartridges on disk (`-cache-dir`, off by default) | A restart should not prefill the system prompt again. Used only by the same binary, model, GPU, OS build and settings |
 | Control tokens are marked (`encode_marked`) | Text that spells `<\|end_message\|>`, such as a source file, must stay text. It used to become the control token, which can end the turn |
 | Lanes (`Engine::swap_kv`, `src/serve.rs`): up to 4 requests run interleaved, each in its own context | A short request waited for a long one: 16–20 s for its first token, now 0.2–1.7 s. Tokens and logits are those of the request alone, bit for bit |
+| The request log also has waiting time, time to first token, pauses, lanes, free memory and sampling (inkserve/README.md → The log) | It showed whether a request was slow, but not why: queued, paused for others, or sampling on the CPU |
 | Keep-alives in streams | Clients time out while a request waits behind others or on a long prompt |
 
 ### Robustness

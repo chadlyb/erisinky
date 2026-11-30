@@ -243,6 +243,24 @@ ids = [(k, x.send(CASES[k][0], **CASES[k][1])) for k in ("short", "greedy", "sha
 for k, i in ids:
     same(k, x.result(i), "memory short, at once: ")
 x.close()
+# what the log reports: lanes, waiting, pauses, memory
+x = Engine(INKSERVE_LANES="2", INKSERVE_CACHE_GB="8")
+A, B = user("Tell a long story about a ship."), user("Tell a long story about a train.")
+kw = dict(temp=1, seed=1, max=250)
+a, b, c = x.send(A, **kw), x.send(B, **kw), x.send(user("And one about a bridge."), **kw)
+(_, a), (_, b), (_, c) = x.result(a), x.result(b), x.result(c)
+check("lanes: empty, new, then taken", [(i["lane"], i["lanes"]) for i in (a, b, c)] == [("empty", "1"), ("new", "2"), ("taken", "2")], (a["lane"], b["lane"], c["lane"]))
+check("the third waited for a lane", c["why"] == "lane" and int(c["wait"]) > 1e6 and a["why"] == b["why"] == "-" and max(int(a["wait"]), int(b["wait"])) < 1e6, (a["wait"], b["wait"], c["wait"]))
+check("overlapping requests paused", min(int(a["paused"]), int(b["paused"])) > 5e5, (a["paused"], b["paused"], c["paused"]))
+check("free memory", all(0 <= int(i["free"]) <= 100 for i in (a, b, c)), a["free"])
+r = x.gen(SYS + user("Hello."), **kw)[1]
+t = x.gen(SYS + user("Hello.") + "<|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|>" + user("Go on."), **kw)[1]
+check("a conversation goes on in its own lane, alone, unpaused", t["lane"] == "own" and int(t["paused"]) < 1e5 and int(t["wait"]) < 1e5, (r["lane"], t["lane"], t["paused"], t["wait"]))
+P = SYS + user(TEXT[:20000])
+a, b = x.send(P + user("1"), **kw), x.send(P + user("2"), **kw)
+(_, a), (_, b) = x.result(a), x.result(b)
+check("the second waited for the shared opening", b["why"] == "opening" and int(b["wait"]) > 1e5, (b["why"], b["wait"], b["from"]))
+x.close()
 # the front end goes away in the middle
 for i in range(3):
     e.send(user(f"Write a long story {i}."), max=2000)
