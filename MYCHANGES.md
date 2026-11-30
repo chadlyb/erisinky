@@ -1,5 +1,7 @@
 # My changes
 
+Part-by-part notes on the engine work up to 2026-11-23. The current summary against upstream is [CHANGES.md](CHANGES.md).
+
 ## Summary
 
 This fork makes erisinky run Inkling 2 Mini closer to how its makers released it, and serve it well to coding agents.

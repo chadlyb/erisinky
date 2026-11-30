@@ -4,6 +4,7 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
 
 ## Next
 
+- **Win back prefill speed:** Q4_K_M prefills 6–8% slower than upstream (4,065 against 4,400 tok/s at 5K) since the native formats came in (`49408bf`). Try one pipeline per weight format (templates or function constants) instead of run-time branches in `deq16_q4k` and the MoE GEMMs; the native file may gain too.
 - **Optional: `attn-q6-out-q6`:** +6.4% decode, with drift at omlx oQ4e's level. Worth it if that speed matters more than the drift (NATIVE.md).
 - **Attention at long context.** At 30K, attention takes ~5 ms of a 15 ms step. It reads the K/V cache well below the weights' rate (inky's notes, on other hardware: ~210 vs ~565 GB/s). Options:
   - a faster split-K kernel. The split count is done for an M5 Max: 24 instead of 8, +27% at 54K
