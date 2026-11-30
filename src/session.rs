@@ -72,6 +72,7 @@ impl<'a> Session<'a> {
         let eng = self.eng;
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
+        assert!(!eng.bad_logits(), "the prefill produced invalid logits (NaN or infinite)");
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
@@ -97,6 +98,7 @@ impl<'a> Session<'a> {
                     cb.waitUntilCompleted();
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
+                    assert!(!eng.bad_logits(), "the model produced invalid logits (NaN or infinite)");
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
                     if stop {

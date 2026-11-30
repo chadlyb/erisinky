@@ -85,7 +85,7 @@ const C_OMIX: u32 = 12; const C_LMHEAD: u32 = 13; const C_ARGMAX: u32 = 14;
 pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
-    "k_topk", "k_norm", "k_gumbel", "k_sampstate",
+    "k_topk", "k_norm", "k_gumbel", "k_sampstate", "k_zero",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_tapcopy", "k_slse", "k_sresid", "k_sdecide", "k_dcopyf", "k_dctx_mix", "k_dctx_fin", "k_dfill", "k_drms", "k_dqk", "k_dattn", "k_dadd", "k_dsilu", "k_dmin", "k_dmv_bf16", "k_dmgate", "k_dmfin", "k_dzero", "k_attn_hs", "k_attn_hs_comb", "k_moe_routeT", "k_moe_guT2", "k_moe_guT3", "k_moe_guT4", "k_moe_guT5", "k_moe_guT6", "k_moe_guT7", "k_moe_guT8", "k_moe_downT2", "k_moe_downT3", "k_moe_downT4", "k_moe_downT5", "k_moe_downT6", "k_moe_downT7", "k_moe_downT8", "k_mvT2", "k_mvT3", "k_mvT4", "k_mvT5", "k_mvT6", "k_mvT7", "k_mvT8", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id", "k_mix_bw_1_1", "k_mix_bw_2_1", "k_mix_bw_3_1", "k_mix_bw_4_1", "k_mix_bw_5_1", "k_mix_bw_6_1", "k_mix_bw_1_3", "k_mix_bw_2_3", "k_mix_bw_3_3", "k_mix_bw_4_3", "k_mix_bw_5_3", "k_mix_bw_6_3", "k_mix_bw_1_4", "k_mix_bw_2_4", "k_mix_bw_3_4", "k_mix_bw_4_4", "k_mix_bw_5_4", "k_mix_bw_6_4", "k_mix_bw_id",
     "k_touch",
 ];
@@ -263,11 +263,11 @@ impl BArena {
     fn vec(&self, i: usize) -> u32 { self.vec0 + (i * self.cap * E) as u32 }
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct ArgmaxArgs { logits_off: u32, n: u32, part_off: u32, nparts: u32, out_index: u32, pad: [u32; 3] }
+struct ArgmaxArgs { logits_off: u32, n: u32, part_off: u32, nparts: u32, out_index: u32, bad_slot: u32, pad: [u32; 2] }
 /// Sampling on the GPU for a decode step's argmax (kernels.metal: k_gumbel, k_sampstate). Set through `Engine::samp`.
 #[repr(C)] #[derive(Clone, Copy, Default, Debug)]
 pub struct SampArgs { pub logits_off: u32, pub n: u32, pub seed_lo: u32, pub seed_hi: u32, pub pos: u32, pub think: u32, pub end: u32,
-                      pub budget: u32, pub state: u32, pub temp: f32, pub softcap: f32, pub pad: u32 }
+                      pub budget: u32, pub state: u32, pub temp: f32, pub softcap: f32, pub bad_slot: u32 }
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
@@ -533,7 +533,7 @@ impl Engine {
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
-        let toks = gpu.buffer((max_ctx + 8) * 4);
+        let toks = gpu.buffer((max_ctx + 16) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
@@ -1194,6 +1194,15 @@ impl Engine {
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
+    /// Zero the K/V caches and reset. After invalid logits, NaN rows past the next prompt's end would otherwise poison it:
+    /// prefill attention reads them with a zero weight, which does not cancel a NaN. Call with the GPU idle.
+    pub fn scrub(&self) {
+        for kv in [&self.kv_swa, &self.kv_full] {
+            let b = kv.borrow();
+            unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, b.length()); }
+        }
+        self.reset();
+    }
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
@@ -1259,6 +1268,11 @@ impl Engine {
         }
         true
     }
+    /// the spare token slot k_argmax2 and k_slse set when they see invalid logits (NaN or infinite); it stays set until cleared
+    fn bad_slot(&self) -> u32 { (self.max_ctx + 12) as u32 }
+    pub fn clear_bad_logits(&self) { self.set_tokens(self.max_ctx + 12, &[0]); }
+    /// whether any sampled or argmax step since clear_bad_logits had invalid logits (read after the step completes)
+    pub fn bad_logits(&self) -> bool { self.token_at(self.max_ctx + 12) != 0 }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
@@ -1887,7 +1901,7 @@ impl Engine {
         let samp = self.samp.get().map(|s| SampArgs { pos: pos as u32, logits_off: self.ar.logits, ..s });
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_gumbel", s, (self.n_vocab.div_ceil(256), 1, 1), 256); }
         let nparts = 128u32;
-        let am = ArgmaxArgs { logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
+        let am = ArgmaxArgs { logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts, out_index: pos as u32 + 1, bad_slot: self.bad_slot(), pad: [0; 2] };
         self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
         self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_sampstate", s, (1, 1, 1), 32); }
@@ -2150,6 +2164,10 @@ impl Engine {
         let e = Enc::new(cb);
         self.bind(&e);
         let b = self.ba.get();
+        // the window K/V scratch (sk, then sv) starts every prefill at zero: see k_zero
+        let zr = [b.sk, b.perm - b.sk];
+        e.pso(&self.gpu.pso("k_zero")); e.bytes(&zr, 5); e.dispatch(((zr[1] as usize).div_ceil(1024), 1, 1), 256);
+        e.barrier();
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
@@ -2213,7 +2231,7 @@ impl Engine {
             self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             if argmax {
                 let nparts = 128u32;
-                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
+                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
@@ -2313,7 +2331,7 @@ impl Engine {
         for i in 0..t {
             let lo = self.ar.vlog + (i * rows) as u32;
             if let Some(sa) = samp { self.go(&e, C_ARGMAX, "k_gumbel", &SampArgs { logits_off: lo, pos: (q + i) as u32, ..sa }, (self.n_vocab.div_ceil(256), 1, 1), 256); }
-            let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + i) as u32, pad: [0; 3] };
+            let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + i) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
             self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
             self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }

@@ -183,6 +183,20 @@ impl Tokenizer {
         }
     }
 
+    /// Encode a prompt whose control tokens are marked: a 0xFF byte (never part of UTF-8) right before each. Everything else is
+    /// plain text, also where it spells a control token. Fails if a mark is not followed by one.
+    pub fn encode_marked(&self, body: &[u8]) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        let mut parts = body.split(|&b| b == 0xFF);
+        self.encode_plain(&String::from_utf8_lossy(parts.next().unwrap_or(&[])), &mut out);
+        for p in parts {
+            let (s, id) = self.specials.iter().find(|(s, _)| !s.is_empty() && p.starts_with(s.as_bytes())).ok_or("a mark without a control token")?;
+            out.push(*id);
+            self.encode_plain(&String::from_utf8_lossy(&p[s.len()..]), &mut out);
+        }
+        Ok(out)
+    }
+
     /// Encode text; when `parse_special`, literal `<|...|>` control tokens become their ids.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
