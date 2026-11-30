@@ -66,6 +66,28 @@ Per request, it reads:
 
 It has no authentication, so keep it on loopback behind m5relay. Images and audio are rejected.
 
+### The log
+
+One line per request, on stderr, with no prompt or reply text. After the time:
+
+| Field | Meaning |
+|---|---|
+| `prompt`, `cached`, `gen`, `think` | tokens: the prompt, how many of them were reused, the reply, its thinking |
+| `prefill`, `decode` | time and speed while it had the GPU |
+| `tools`, `total` | tool calls; time from arrival to the end |
+| `open` | requests there were when it arrived, with it |
+| `queue` | waiting for a slot (all `-lanes` in use) |
+| `wait`, `why` | then waiting for the engine: for a `lane` (memory was short) or an `opening` another request was prefilling |
+| `first` | time to its first token |
+| `paused` | after its start, while others had the GPU |
+| `lane`, `lanes` | `own`: its conversation's. `empty`: an unused one. `new`: a new one. `taken`: another conversation's. And how many there were |
+| `from` | what it continued from: `live`, a `point` in its lane, a parked `slot`, or `cold` |
+| `free` | the Mac's free memory at its end, in percent |
+| `temp`, `top_p`, `top_k` | its sampling. With top-p below 1 or top-k set, it ran on the CPU |
+| `end` | `stop`, `length`, `cancel`, `context`, or an error |
+
+`-` (or 0): not known, because it ended first. A request that never started has no `lane` or `from`, and its `wait` is only in `total`.
+
 ### Under m5ctl
 
 On the author's Mac, m5ctl starts and stops inkserve, so its memory budget counts it. There are two catalog entries, both on port 8045 and served under their own ids:

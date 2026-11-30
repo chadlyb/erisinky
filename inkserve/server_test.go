@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,11 @@ func fakeReply(mu *sync.Mutex, id, body string, stop chan struct{}) {
 	if strings.Contains(body, "slow") {
 		time.Sleep(300 * time.Millisecond)
 	}
+	if strings.Contains(body, "report") {
+		say("P prompt=5 cached=3 us=20000 h=0 from=slot wait=1500000 why=opening lane=taken lanes=4", "T 5 s "+fmt.Sprintf("%x", tokText), "T 6 n 6869",
+			"T 7 s "+fmt.Sprintf("%x", tokEnd), "E stop gen=3 think=0 us=30000 paused=250000 free=87")
+		return
+	}
 	if strings.Contains(body, "toolong") {
 		say("P prompt=2000 cached=0 us=0", "E context gen=0 think=0 us=0")
 		return
@@ -113,6 +119,52 @@ func fakeEngine(t *testing.T) *Engine {
 	}
 	t.Cleanup(func() { _ = e.Close() })
 	return e
+}
+
+func TestLog(t *testing.T) {
+	var buf strings.Builder
+	s := &Server{Model: "m", Engine: fakeEngine(t), Log: log.New(&buf, "", 0), Defaults: Defaults{Effort: 0.2, Temperature: 1, TopP: 1}}
+	for _, c := range []struct {
+		body, want string
+		code       int
+	}{
+		{`"report"}],"top_p":0.9,"top_k":40`, `^prompt=5 cached=3 prefill=0.02s gen=3 think=0 decode=100.0tok/s tools=0 total=\d+\.\ds ` +
+			`open=1 queue=0.00s wait=1.50s why=opening first=\d+\.\d\ds paused=0.25s lane=taken lanes=4 from=slot free=87 temp=1 top_p=0.9 top_k=40 end=stop\n$`, 200},
+		{`"broken"}]`, ` why=- first=\d+\.\d\ds paused=0.00s lane=- lanes=0 from=- free=- temp=1 top_p=1 top_k=0 end=error: engine: a GPU command`, 500},
+		{`"toolong"}]`, ` gen=0 .* first=- .* end=context\n$`, 400},
+	} {
+		buf.Reset()
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":`+c.body+`}`)))
+		if w.Code != c.code || !regexp.MustCompile(c.want).MatchString(buf.String()) {
+			t.Errorf("%s: %d %q", c.body, w.Code, buf.String())
+		}
+	}
+
+	// four at once in three lanes: the last one queues, and gives up
+	e := s.Engine
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	up := make(chan bool)
+	for range 3 {
+		go func() {
+			_, _ = e.Generate(ctx, "forever", GenParams{}, nil, func(sp bool, _ []byte) error {
+				if sp {
+					up <- true
+				}
+				return nil
+			})
+		}()
+	}
+	for range 3 {
+		<-up
+	}
+	ctx4, cancel4 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel4()
+	res, err := e.Generate(ctx4, "x", GenParams{}, nil, func(bool, []byte) error { return nil })
+	if !errors.Is(err, context.DeadlineExceeded) || res.Open != 4 || res.Queue < 90*time.Millisecond || res.First != 0 {
+		t.Errorf("%v %+v", err, res)
+	}
 }
 
 func TestInterleaved(t *testing.T) {

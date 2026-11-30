@@ -32,6 +32,7 @@ type Engine struct {
 	err   error         // why it exited
 	calls map[string]*call
 	next  int
+	open  int // callers of Generate, waiting or running; guarded by mu
 }
 
 // call is a running request: the engine's lines for it. The queue has no limit, so a slow client holds up only its own reply.
@@ -88,6 +89,18 @@ type GenResult struct {
 	ThinkTokens  int
 	Gen          time.Duration
 	Reason       string // stop | length | cancel | context (error is returned as an error)
+
+	// for the log; the strings are the engine's words (src/serve.rs) and empty if it did not say
+	Open   int           // requests there were when this one came, with it
+	Queue  time.Duration // until a slot was free
+	Wait   time.Duration // then until the engine started it
+	Why    string        // what Wait was for: a lane, an opening that another request was prefilling
+	First  time.Duration // until its first token; 0 if there was none
+	Paused time.Duration // after its start, while others had the GPU
+	Lane   string        // the lane it got: own, empty, taken (another conversation's) or new
+	Lanes  int           // how many there were then
+	From   string        // where its prefix came from
+	Free   string        // the Mac's free memory at its end, in percent
 }
 
 // ErrStop, returned by a token callback, ends the generation early (for example at a stop string).
@@ -191,12 +204,25 @@ func (e *Engine) Close() error {
 // Generate runs one prompt. onToken gets each generated token; returning ErrStop ends the reply, any other error
 // aborts it. If ctx ends (the client went away) the generation stops.
 func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPrefill func(GenResult), onToken func(special bool, b []byte) error) (GenResult, error) {
+	start := time.Now()
+	var res GenResult
+	e.mu.Lock()
+	e.open++
+	res.Open = e.open
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.open--
+		e.mu.Unlock()
+	}()
 	select {
 	case e.slots <- struct{}{}:
+		res.Queue = time.Since(start)
 	case <-ctx.Done():
-		return GenResult{}, ctx.Err()
+		res.Queue = time.Since(start)
+		return res, ctx.Err()
 	case <-e.dead:
-		return GenResult{}, e.deadErr()
+		return res, e.deadErr()
 	}
 	defer func() { <-e.slots }()
 
@@ -204,7 +230,7 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 	e.mu.Lock()
 	if e.calls == nil {
 		e.mu.Unlock()
-		return GenResult{}, e.deadErr()
+		return res, e.deadErr()
 	}
 	e.next++
 	id := strconv.Itoa(e.next)
@@ -223,10 +249,9 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 	}()
 	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d mark=1 len=%d\n",
 		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, p.Seed, p.Budget, len(prompt)) + prompt); err != nil {
-		return GenResult{}, e.deadErr()
+		return res, e.deadErr()
 	}
 
-	var res GenResult
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -257,6 +282,10 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			res.CachedTokens, _ = strconv.Atoi(kv["cached"])
 			us, _ := strconv.Atoi(kv["us"])
 			res.Prefill = time.Duration(us) * time.Microsecond
+			us, _ = strconv.Atoi(kv["wait"])
+			res.Wait = time.Duration(us) * time.Microsecond
+			res.Why, res.Lane, res.From = kv["why"], kv["lane"], kv["from"]
+			res.Lanes, _ = strconv.Atoi(kv["lanes"])
 			if onPrefill != nil {
 				onPrefill(res)
 			}
@@ -267,6 +296,9 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			b, err := hex.DecodeString(f[3])
 			if err != nil {
 				return res, fmt.Errorf("engine: bad token line %q", line)
+			}
+			if res.First == 0 {
+				res.First = time.Since(start)
 			}
 			if err := onToken(f[2] == "s", b); err != nil {
 				cbErr = err
@@ -283,6 +315,9 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			res.ThinkTokens, _ = strconv.Atoi(kv["think"])
 			us, _ := strconv.Atoi(kv["us"])
 			res.Gen = time.Duration(us) * time.Microsecond
+			us, _ = strconv.Atoi(kv["paused"])
+			res.Paused = time.Duration(us) * time.Microsecond
+			res.Free = kv["free"]
 			if errors.Is(cbErr, ErrStop) {
 				res.Reason = "stop"
 				return res, nil

@@ -10,9 +10,12 @@
 //! engine -> front end
 //!   `R ctx=N vocab=N eos=ID lanes=N` once, when the model is loaded
 //!   then, for a request with `id=ID`, every line starts with `@ID `:
-//!   `P prompt=N cached=N us=N h=HASH from=live|point|slot|cold` after the prefill (cached: prompt tokens reused)
+//!   `P prompt=N cached=N us=N h=HASH from=live|point|slot|cold wait=US why=-|lane|opening lane=own|empty|taken|new lanes=N` after the
+//!     prefill (cached: prompt tokens reused; wait: from arrival to its start, and what for last; lane: the context it got, its own
+//!     conversation's, an unused one, another conversation's or a new one; lanes: how many contexts there are now)
 //!   `T ID s|n HEX` per generated token (s: control token; HEX: the token's bytes)
-//!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context | error
+//!   `E REASON gen=N think=N us=N paused=US free=PERCENT` at the end. REASON: stop | length | cancel | context | error
+//!     (paused: since its start, while others had the GPU; free: the Mac's memory; both only for requests that started)
 //!     (error: a GPU command failed or the logits were NaN or infinite; the reply is cut and the engine drops its cached context.
 //!     If the GPU then refuses even a trivial command, the engine exits with status 1)
 //!   `F MESSAGE` for a malformed request
@@ -489,7 +492,7 @@ impl Conv<'_> {
 }
 
 /// a request that waits for a lane, or for an opening that another one is prefilling
-struct Waiting { r: Req, toks: Vec<u32> }
+struct Waiting { r: Req, toks: Vec<u32>, since: Instant, why: &'static str }
 
 /// a running request
 struct Job {
@@ -499,6 +502,8 @@ struct Job {
     toks: Vec<u32>,
     cached: usize,
     from: &'static str,
+    waited: String,                          // the P line's report on its start
+    begun: Instant,
     at: usize,                               // prefilled up to here
     cuts: VecDeque<(usize, Kind)>,           // restore points to take on the way
     new_head: Option<Point>,
@@ -576,10 +581,15 @@ impl<'a, W: Write> Serve<'a, W> {
                     let w = self.waiting.remove(i).unwrap();
                     self.line(&tag(&w.r.id), "E cancel gen=0 think=0 us=0");
                     self.inbox.finished(&w.r.id);
-                } else if let Some(conv) = self.admissible(i) {
-                    let w = self.waiting.remove(i).unwrap();
-                    self.admit(w, conv);
-                } else { i += 1; }
+                } else {
+                    match self.admissible(i) {
+                        Ok(conv) => {
+                            let w = self.waiting.remove(i).unwrap();
+                            self.admit(w, conv);
+                        }
+                        Err(why) => { self.waiting[i].why = why; i += 1; }
+                    }
+                }
             }
             if let Some(mut j) = self.jobs.pop_front() {
                 match self.turn(&mut j) {
@@ -601,14 +611,14 @@ impl<'a, W: Write> Serve<'a, W> {
 
     /// Accept a request: tokenize it and let it wait.
     fn receive(&mut self, r: Req, body: &[u8]) {
-        let t = tag(&r.id);
+        let (t, t0) = (tag(&r.id), Instant::now());
         let toks = if r.mark { self.tk.encode_marked(body) } else { Ok(self.tk.encode(&String::from_utf8_lossy(body), true)) };
         let refused = match &toks {
             Err(e) => Some(format!("F {e}")),
             Ok(t) if t.is_empty() || t.len() + 2 >= self.eng.max_ctx => Some(format!("P prompt={} cached=0 us=0", t.len())),
             _ => None,
         };
-        let Some(l) = refused else { self.waiting.push_back(Waiting { r, toks: toks.unwrap() }); return };
+        let Some(l) = refused else { self.waiting.push_back(Waiting { r, toks: toks.unwrap(), since: t0, why: "-" }); return };
         self.line(&t, &l);
         if l.starts_with('P') { self.line(&t, "E context gen=0 think=0 us=0"); }
         self.inbox.finished(&r.id);
@@ -640,9 +650,9 @@ impl<'a, W: Write> Serve<'a, W> {
     }
 
     /// The lane for a waiting request: the idle context that reaches deepest into it, if that is its conversation; or else a new
-    /// one, if there is room; or else that one, the least recently used first. None: it waits, for a lane or because a running
+    /// one, if there is room; or else that one, the least recently used first. Err: it waits, for a lane or because a running
     /// prefill is about to compute more of it than is known (that one will leave a point there).
-    fn admissible(&mut self, w: usize) -> Option<Option<usize>> {
+    fn admissible(&mut self, w: usize) -> Result<Option<usize>, &'static str> {
         let toks = &self.waiting[w].toks;
         let slot = self.cache.find(toks, 0).map_or(0, |f| f.1);
         let free = |i: &usize| !self.convs[*i].busy;
@@ -651,7 +661,7 @@ impl<'a, W: Write> Serve<'a, W> {
             .or_else(|| (0..self.convs.len()).filter(free).find(|&i| self.convs[i].points.is_empty() && self.convs[i].live.is_empty()));
         // without the cache, a new context could not share this one's opening
         let idle = if idle.is_none() && !(self.room(toks.len()) && (self.cache.on() || best.is_none_or(|i| self.convs[i].reach(toks).0 == 0))) {
-            Some(best?)
+            Some(best.ok_or("lane")?)
         } else { idle };
         if self.cache.on() && !self.jobs.is_empty() {
             let known = self.convs.iter().map(|c| if c.busy { best_point(&c.points, &c.live, toks).map_or(0, |p| p.n) } else { c.reach(toks).0 }).max().unwrap_or(0)
@@ -660,24 +670,31 @@ impl<'a, W: Write> Serve<'a, W> {
                 let c = common(&j.toks, toks).min(toks.len() - 2.min(toks.len())).min(j.toks.len() - 2.min(j.toks.len()));
                 if c < known + MIN_SPLIT || j.at + 2 > c { continue; }
                 // the point to wait for: there already, or a new one
-                if let Some(&(d, _)) = j.cuts.iter().rev().find(|x| x.0 <= c) { if d >= known + MIN_SPLIT && c < d + MIN_SPLIT { return None; } }
+                if let Some(&(d, _)) = j.cuts.iter().rev().find(|x| x.0 <= c) { if d >= known + MIN_SPLIT && c < d + MIN_SPLIT { return Err("opening"); } }
                 if j.cuts.iter().all(|&(d, _)| c + 2 <= d || d + 2 <= c) {
                     let k = j.cuts.iter().position(|x| x.0 > c).unwrap_or(j.cuts.len());
                     j.cuts.insert(k, (c, Kind::Split));
-                    return None;
+                    return Err("opening");
                 }
-                if j.cuts.iter().any(|&(d, _)| d <= c && d >= known + MIN_SPLIT) { return None; }
+                if j.cuts.iter().any(|&(d, _)| d <= c && d >= known + MIN_SPLIT) { return Err("opening"); }
             }
         }
-        Some(idle)
+        Ok(idle)
     }
 
     /// Give a request its context: the prefix it can reuse (a live context, or a restore point of it or of a parked conversation,
     /// whichever reaches deepest), and what is left to prefill.
     fn admit(&mut self, w: Waiting, lane: Option<usize>) {
         let t0 = Instant::now();
-        let Waiting { r, toks } = w;
+        let Waiting { r, toks, since, why } = w;
+        let wait = since.elapsed();
         let (eng, tk, n) = (self.eng, self.tk, toks.len());
+        let got = match lane {
+            None => "new",
+            Some(i) if self.convs[i].live.is_empty() => "empty",
+            Some(i) if Self::loses(&self.convs[i], &toks, self.cache.find(&toks, 0).map_or(0, |f| f.1)) || self.convs[i].reach(&toks).0 == 0 => "taken",
+            Some(_) => "own",
+        };
         // a point of another context that reaches further than this one and the parked ones: park a copy
         let idle_reach = lane.map_or(0, |i| self.convs[i].reach(&toks).0);
         // where this prompt parts from what is known: worth a restore point, others may share that opening too
@@ -759,7 +776,8 @@ impl<'a, W: Write> Serve<'a, W> {
             }
         }
         let pick = Pick { state: r.seed ^ 0x9E37_79B9_7F4A_7C15 };
-        self.jobs.push_front(Job { tag: tag(&r.id), r, conv: i, toks, cached, from, at: cached, cuts: cuts.into(), new_head: None, started: false,
+        self.jobs.push_front(Job { tag: tag(&r.id), r, conv: i, toks, cached, from,
+                                   waited: format!("wait={} why={why} lane={got} lanes={}", wait.as_micros(), self.convs.len()), begun: t0, at: cached, cuts: cuts.into(), new_head: None, started: false,
                                    chain: None, logits: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
                                    t_prefill: t0.elapsed(), t_gen: Duration::ZERO, t_pick: 0.0, t_feed: 0.0 });
     }
@@ -775,7 +793,7 @@ impl<'a, W: Write> Serve<'a, W> {
             if r.is_some() || j.at < j.toks.len() { return r; }
             // h: a hash of the last position's logits, so tests can compare prefill paths bit for bit
             let h = self.eng.logits().iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
-            self.line(&j.tag, &format!("P prompt={} cached={} us={} h={h:016x} from={}", j.toks.len(), j.cached, j.t_prefill.as_micros(), j.from));
+            self.line(&j.tag, &format!("P prompt={} cached={} us={} h={h:016x} from={} {}", j.toks.len(), j.cached, j.t_prefill.as_micros(), j.from, j.waited));
         }
         let t1 = Instant::now();
         let r = self.gen_turn(j);
@@ -888,7 +906,8 @@ impl<'a, W: Write> Serve<'a, W> {
             eprintln!("[serve prof] ctx={} gen={} pick={:.3}ms feed={:.3}ms per token, total {:.3}ms", c.sess.n_past, j.gen, j.t_pick * 1e3 / g,
                       j.t_feed * 1e3 / g, j.t_gen.as_secs_f64() * 1e3 / g);
         }
-        self.line(&j.tag, &format!("E {reason} gen={} think={} us={}", j.gen, j.think_n, j.t_gen.as_micros()));
+        let paused = j.begun.elapsed().saturating_sub(j.t_prefill + j.t_gen);
+        self.line(&j.tag, &format!("E {reason} gen={} think={} us={} paused={} free={}", j.gen, j.think_n, j.t_gen.as_micros(), paused.as_micros(), memory().0));
         self.inbox.finished(&j.r.id);
         if lost && !eng.gpu_works() {
             eprintln!("[serve] the GPU refuses this process's work: exiting, for a restart");
