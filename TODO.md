@@ -4,7 +4,6 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
 
 ## Next
 
-- **DFlash2 drafter:** check its weights and license, then measure acceptance on `o6` with agent text (IDEAS.md → Speed).
 - **Split count on the M5 Pro:** sweep `INK_SPLITS` (IDEAS.md → Speed).
 - **Optional: `attn-q6-out-q6`:** +6.4% decode, with drift at omlx oQ4e's level. Worth it if that speed matters more than the drift (NATIVE.md).
 - **Attention at long context.** At 30K, attention takes ~5 ms of a 15 ms step. It reads the K/V cache well below the weights' rate (inky's notes, on other hardware: ~210 vs ~565 GB/s). Options:
