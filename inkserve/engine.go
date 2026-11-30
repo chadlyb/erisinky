@@ -202,7 +202,7 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 				return res, ctx.Err()
 			}
 			if res.Reason == "error" {
-				return res, errors.New("engine: the model produced invalid logits")
+				return res, errors.New("engine: a GPU command failed or the model produced invalid logits (see the engine's log)")
 			}
 			return res, nil
 		case "F":

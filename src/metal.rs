@@ -1,5 +1,6 @@
 //! Thin, zero-overhead-ish wrapper around objc2-metal for compute work.
 
+use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -7,16 +8,30 @@ use objc2_metal::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+/// Set when a command buffer failed (out of memory, page fault, timeout, ...): what it should have written is missing or stale.
+/// Metal reports this only on the buffer, so every buffer gets a completion handler; they run before waitUntilCompleted returns.
+static FAILED: AtomicBool = AtomicBool::new(false);
+pub fn gpu_failed() -> bool { FAILED.load(Ordering::SeqCst) }
+pub fn clear_gpu_failed() { FAILED.store(false, Ordering::SeqCst); }
+fn check(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if cb.status() == MTLCommandBufferStatus::Error {
+        FAILED.store(true, Ordering::SeqCst);
+        eprintln!("[inkling] GPU command failed: {}", cb.error().map_or("no details".into(), |e| e.localizedDescription().to_string()));
+    }
+}
 
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     psos: std::cell::RefCell<HashMap<String, Pso>>,
+    on_done: RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>)>,
 }
 
 impl Gpu {
@@ -29,7 +44,7 @@ impl Gpu {
         let lib = dev
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
-        let g = Gpu { dev, queue, lib, psos: Default::default() };
+        let g = Gpu { dev, queue, lib, psos: Default::default(), on_done: RcBlock::new(|cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| check(unsafe { cb.as_ref() })) };
         for k in kernels { g.pso(k); }
         g
     }
@@ -63,7 +78,11 @@ impl Gpu {
         }
     }
 
-    pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
+    pub fn cmd(&self) -> CmdBuf {
+        let cb = self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf");
+        unsafe { cb.addCompletedHandler(&*self.on_done as *const DynBlock<_> as *mut _) };
+        cb
+    }
 }
 
 pub struct Enc {
