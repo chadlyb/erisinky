@@ -34,6 +34,13 @@ impl<'a> Session<'a> {
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
     pub fn prefill(&mut self, toks: &[u32]) -> u32 {
+        self.prefill_until(toks, &mut || false);
+        self.eng.token_at(self.n_past)
+    }
+
+    /// Like prefill, but stops between chunks, with at least two tokens left, once `stop` says so. Returns how many of `toks`
+    /// were fed; the logits are the last one's only if it fed all.
+    pub fn prefill_until(&mut self, toks: &[u32], stop: &mut dyn FnMut() -> bool) -> usize {
         let mut all: Vec<u32> = self.pending.take().into_iter().collect();
         all.extend_from_slice(toks);
         assert!(!all.is_empty());
@@ -46,20 +53,26 @@ impl<'a> Session<'a> {
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
         let mut p0 = self.n_past;
-        let mut last: Option<CmdBuf> = None;
+        let mut inflight: VecDeque<CmdBuf> = VecDeque::new();
         while p0 < end {
+            // two chunks in flight: the GPU never waits for the CPU, and a stop takes effect within two chunks
+            if inflight.len() == 2 {
+                inflight.pop_front().unwrap().waitUntilCompleted();
+                if end - p0 >= 2 && stop() { break; }
+            }
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
             cb.commit();
-            last = Some(cb);
+            inflight.push_back(cb);
             p0 += t;
         }
-        last.unwrap().waitUntilCompleted();
-        self.n_past = end;
-        self.stats.prompt_tokens += all.len();
+        if let Some(cb) = inflight.back() { cb.waitUntilCompleted(); }
+        let fed = p0 - self.n_past;
+        self.n_past = p0;
+        self.stats.prompt_tokens += fed;
         self.stats.prompt_time += t0.elapsed();
-        self.eng.token_at(end)
+        fed + toks.len() - all.len()
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.

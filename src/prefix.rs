@@ -185,6 +185,10 @@ impl Cache {
     /// Longest prefix `toks` shares with any slot.
     pub fn shared(&self, toks: &[u32]) -> usize { self.slots.iter().map(|s| common(&s.toks, toks)).max().unwrap_or(0) }
 
+    /// How much of `toks` the cartridges know.
+    pub fn disk_reach(&self, toks: &[u32]) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.entries.iter().filter(|e| e.toks.len() < toks.len() && toks.starts_with(&e.toks)).map(|e| e.toks.len()).max().unwrap_or(0))
+    }
     /// Bring a cartridge that reaches past `min` tokens of `toks` into a slot, if there is one.
     pub fn from_disk(&mut self, eng: &Engine, toks: &[u32], min: usize) -> bool {
         let Some(d) = &mut self.disk else { return false };

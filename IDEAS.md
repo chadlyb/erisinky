@@ -36,13 +36,13 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 ## Serving
 
-- **Interleave requests** (inkspren: up to 3, switching at prompt chunks and decode windows; our own suggestion too). Doesn't raise throughput; it cuts waiting. *Ours*: median wait for the first token with 8 agents is 27 s, against 10 s on inky. Parking makes a switch cheap.
-- **Batched decode of 2–8 conversations.** *Ours*, against inky's server at ~17K: we finish first up to 8 agents with 250-token replies and are even at 4 with 1,000-token ones; inky wins from 8 with long replies (1.3× at 8, 1.6× at 16). Porting its lanes isn't attractive (src is ~98,000 lines larger, other attention arithmetic). The verify pass's small-batch kernels are our start. Until then: run inky beside this for swarms of 8 or more with long replies.
+- **Batched decode of 2–8 conversations.** *Ours*, against inky's server at ~17K: we finish first up to 8 agents with 250-token replies and are even at 4 with 1,000-token ones; inky wins from 8 with long replies (1.3× at 8, 1.6× at 16). Porting its lanes isn't attractive (src is ~98,000 lines larger, other attention arithmetic). The verify pass's small-batch kernels are our start. Until then: run inky beside this for swarms of 8 or more with long replies. *Estimate, not measured:* from verify-pass times (17.4 and 23.9 ms for 2 and 4 tokens, 11.1 for one) plus each lane's attention, about 100 and 140 tok/s in total at 19K, against 82. Optimistic: those tokens share more experts than unrelated conversations would. Measure the pass with unrelated tokens first. Lanes (`Engine::swap_kv`) give it the separate contexts; the kernels would need a position, rings, K/V and convolution state per row. Replies would no longer be bit-identical to running alone.
+- **Finish equal work in order.** Lanes make agents with equal work finish each turn 8–12% later. Letting a request run longer once it has started (fewer, longer turns, or shortest first) would give some of that back.
 - **Better eviction than LRU.** Agents taking turns is LRU's worst case: 16 agents at 8 GB reuse 32% of their prompts, at 16 GB 73% (*ours*). Evict by what is cheapest to rebuild, or keep shared openings longest.
 - **Smaller parked state.** K/V in 8 bits while parked would halve it, but is not exact.
 - **Regenerate with no prefill** (inkling-server): keep the last logits with a point. Today the last two tokens run again.
 - **A point before the last user message,** for retries and edits (inkling-server's open issue).
-- **Finish and cache a long prompt when the client leaves** (inkling-server), so a retry resumes.
+- **Finish a long prompt when the client leaves** (inkling-server). A request stopped in its prefill keeps what it has computed, and a retry goes on from there; it doesn't finish the rest.
 - **Stream tool-call arguments piece by piece** (inkling-server). Today a call arrives whole.
 - **Keep-alives for non-streaming requests:** leading whitespace in the JSON would work, but fixes the status at 200.
 - **inkserve restarts a failed engine itself** instead of exiting.
@@ -88,4 +88,4 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 ## Done
 
-2026-11-29/30, all in `inkserve`: the window scratch is zeroed, invalid logits and failed GPU commands stop the reply, control tokens in text stay text, 24 splits on an M5 Max, inkconvert checks, parked conversations, cartridges, shared pages, keep-alives.
+2026-11-29/30, all in `inkserve`: the window scratch is zeroed, invalid logits and failed GPU commands stop the reply, control tokens in text stay text, 24 splits on an M5 Max, inkconvert checks, parked conversations, cartridges, shared pages, keep-alives, lanes (requests interleaved; inkserve/ARCHITECTURE.md → Lanes).

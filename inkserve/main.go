@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,7 @@ func main() {
 	dspark := flag.String("dspark", "", "DSpark drafter GGUF: speculative decoding, a few percent faster on agent replies (off when empty)")
 	cacheGB := flag.Float64("cache-gb", 4, "memory for parked conversations and shared openings, in GiB (0: keep only the live conversation)")
 	cacheDir := flag.String("cache-dir", "", "private folder for system-prompt cartridges, which survive restarts (off when empty; they hold prompt contents)")
+	lanes := flag.Int("lanes", 4, "requests to run interleaved, each with its own context in memory (1: one after the other; always 1 with -dspark)")
 	cacheDiskGB := flag.Float64("cache-disk-gb", 8, "disk limit for -cache-dir, in GiB")
 	flag.Parse()
 
@@ -55,11 +57,12 @@ func main() {
 	}
 	eng, err := StartEngine(expand(*engineBin), expand(*model), drafter, *ctx, []string{
 		"INKSERVE_CACHE_GB=" + ftoa(*cacheGB), "INKSERVE_CACHE_DIR=" + expand(*cacheDir), "INKSERVE_CACHE_DISK_GB=" + ftoa(*cacheDiskGB),
+		"INKSERVE_LANES=" + strconv.Itoa(*lanes),
 	}, os.Stderr)
 	if err != nil {
 		logger.Fatal(err)
 	}
-	logger.Printf("engine ready: context %d, vocabulary %d", eng.Ctx, eng.Vocab)
+	logger.Printf("engine ready: context %d, vocabulary %d, lanes %d", eng.Ctx, eng.Vocab, eng.Lanes)
 
 	srv := &Server{Model: *name, Engine: eng, Log: logger, Defaults: Defaults{
 		Effort: eff, Budget: *budget, Temperature: *temp, TopP: *topP, TopK: *topK, MaxTokens: *maxTokens}}

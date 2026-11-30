@@ -385,7 +385,7 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    w: Buf, pub pb: Buf, cs: Buf, pub toks: Buf, ctr: Buf,
+    w: Buf, pub pb: Buf, cs: std::cell::RefCell<Buf>, pub toks: Buf, ctr: Buf,
     /// when set, a step's argmax becomes a draw (SampArgs); serve.rs sets it for one generation
     pub samp: std::cell::Cell<Option<SampArgs>>,
     /// set while a verify pass is encoded (encode_verify): small-T kernels, logits for every position
@@ -417,6 +417,9 @@ pub struct Engine {
     pub n_vocab: usize,
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
+
+/// one context's state on the GPU: conv state, sliding-window rings, full-attention K/V (see Engine::swap_kv)
+pub struct KvBufs { cs: Buf, swa: Buf, full: Buf, swa_cap: usize, full_cap: usize }
 
 fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
@@ -561,7 +564,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs: RefCell::new(cs), toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1016,18 +1019,18 @@ impl Engine {
     /// conv state and sliding-window rings, to rerun the same decode steps
     pub fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
         let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() };
-        (g(&self.cs), g(&self.kv_swa.borrow()))
+        (g(&self.cs.borrow()), g(&self.kv_swa.borrow()))
     }
     pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
         unsafe {
-            std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
+            std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.borrow().contents().as_ptr() as *mut u8, s.0.len());
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
         }
     }
     pub fn has_tier(&self) -> bool { self.tier.is_some() }
     pub fn gpu_name(&self) -> String { self.gpu.dev.name().to_string() }
     /// sizes of snapshot()'s two parts
-    pub fn state_bytes(&self) -> (usize, usize) { (self.cs.length(), self.kv_swa.borrow().length()) }
+    pub fn state_bytes(&self) -> (usize, usize) { (self.cs.borrow().length(), self.kv_swa.borrow().length()) }
     /// (slot, K|V, group) row blocks of the full-attention cache
     fn full_blocks(&self) -> usize { self.slot_kind.iter().filter(|k| !k.0).count() * 2 * NKV }
     /// bytes of the full-attention K/V rows of `n` positions
@@ -1058,13 +1061,13 @@ impl Engine {
     pub fn read_state<R>(&self, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
         let kv = self.kv_swa.borrow();
         let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) };
-        f(g(&self.cs), g(&kv))
+        f(g(&self.cs.borrow()), g(&kv))
     }
     /// Overwrite them, piece by piece: f gets a writer (rings?, offset, bytes). GPU idle.
     pub fn write_state(&self, f: impl FnOnce(&dyn Fn(bool, usize, &[u8]))) {
-        let kv = self.kv_swa.borrow();
+        let (kv, cs) = (self.kv_swa.borrow(), self.cs.borrow());
         f(&|swa, off, data| {
-            let b: &Buf = if swa { &kv } else { &self.cs };
+            let b: &Buf = if swa { &kv } else { &cs };
             assert!(off + data.len() <= b.length());
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (b.contents().as_ptr() as *mut u8).add(off), data.len()); }
         });
@@ -1245,9 +1248,23 @@ impl Engine {
         (swa, full)
     }
 
+    /// Buffers for another context, with full-size rings. No disk tier.
+    pub fn new_kv(&self) -> KvBufs {
+        assert!(self.tier.is_none());
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let (swa_cap, full_cap) = (self.swa_cap.get(), KV_CAP0.min(self.max_ctx));
+        let size = |slots: usize, cap: usize| slots * 2 * NKV * cap * HD * self.kvb;
+        KvBufs { cs: self.gpu.buffer(self.cs.borrow().length()), swa: self.gpu.buffer(size(n_swa, swa_cap)),
+                 full: self.gpu.buffer(size(N_SLOT - n_swa, full_cap)), swa_cap, full_cap }
+    }
+    /// Continue with another context's buffers; returns the current ones. GPU idle (commands don't retain their buffers).
+    pub fn swap_kv(&self, b: KvBufs) -> KvBufs {
+        KvBufs { cs: self.cs.replace(b.cs), swa: self.kv_swa.replace(b.swa), full: self.kv_full.replace(b.full),
+                 swa_cap: self.swa_cap.replace(b.swa_cap), full_cap: self.full_cap.replace(b.full_cap) }
+    }
     pub fn reset(&self) {
         self.tier_reset();
-        unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+        unsafe { std::ptr::write_bytes(self.cs.borrow().contents().as_ptr() as *mut u8, 0, self.cs.borrow().length()); }
     }
 
     /// Zero the K/V caches and reset. After invalid logits, NaN rows past the next prompt's end would otherwise poison it:
@@ -1835,7 +1852,7 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs.borrow(), 0, 4); e.buf(&self.toks, 0, 6);
         e.buf(&self.ctr, 0, 7);
     }
 
@@ -2372,7 +2389,7 @@ impl Engine {
         assert!(keep >= 1 && keep <= t);
         if keep == t { return; }
         let hist = unsafe { (self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.vhist as usize) };
-        let cs = self.cs.contents().as_ptr() as *mut f32;
+        let cs = self.cs.borrow().contents().as_ptr() as *mut f32;
         for slot in 0..N_SLOT {
             for ch in 0..NCH {
                 for j in 0..3 {

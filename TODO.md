@@ -21,4 +21,4 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
   - acceptance: the drafter keeps 1.7–2.8 tokens per cycle on agent text. A drafter fine-tuned on agent transcripts would help most.
   - verify cost: a 4-token pass reads the union of its tokens' experts, ~2× a decode step. That's bandwidth, so kernel tuning has little left.
   - an end-to-end agent eval with DSpark on, to see the gain on real turns (the serve benchmark used 300-token continuations)
-- **Several conversations at once.** inky has this ("lanes"); see the comparison in IDEAS.md → Serving. Conversations that take turns are done (`src/prefix.rs`).
+- **Batched decode of several conversations.** inky has this; see the comparison and an estimate in IDEAS.md → Serving. Interleaving (one at a time on the GPU) is done: inkserve/ARCHITECTURE.md → Lanes.

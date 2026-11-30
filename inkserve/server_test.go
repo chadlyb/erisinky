@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,39 +26,79 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	in := bufio.NewReader(os.Stdin)
-	fmt.Println("R ctx=1000 vocab=10 eos=1")
+	fmt.Println("R ctx=1000 vocab=10 eos=1 lanes=3")
+	var mu sync.Mutex
+	stops := map[string]chan struct{}{}
 	for {
 		line, err := in.ReadString('\n')
 		if err != nil {
 			return
 		}
+		if id, ok := strings.CutPrefix(strings.TrimSpace(line), "X "); ok {
+			mu.Lock()
+			if c := stops[id]; c != nil {
+				close(c)
+				delete(stops, id)
+			}
+			mu.Unlock()
+			continue
+		}
 		if !strings.HasPrefix(line, "G ") {
 			continue
 		}
-		var n int
-		fmt.Sscanf(line[strings.Index(line, "len="):], "len=%d", &n)
-		body := make([]byte, n)
-		_, _ = io.ReadFull(in, body)
-		if strings.Contains(string(body), "slow") {
-			time.Sleep(300 * time.Millisecond)
-		}
-		if strings.Contains(string(body), "toolong") {
-			fmt.Println("P prompt=2000 cached=0 us=0\nE context gen=0 think=0 us=0")
-			continue
-		}
-		fmt.Println("P prompt=5 cached=0 us=1\nT 5 s " + fmt.Sprintf("%x", tokText) + "\nT 6 n 6869")
-		if strings.Contains(string(body), "pause") {
-			time.Sleep(300 * time.Millisecond)
-		}
-		if strings.Contains(string(body), "broken") {
-			fmt.Println("E error gen=1 think=0 us=1")
-			continue
-		}
-		fmt.Println("T 7 s " + fmt.Sprintf("%x", tokEnd) + "\nE stop gen=3 think=0 us=1")
+		kv := fields(strings.Fields(line))
+		n, _ := strconv.Atoi(kv["len"])
+		b := make([]byte, n)
+		_, _ = io.ReadFull(in, b)
+		stop := make(chan struct{})
+		mu.Lock()
+		stops[kv["id"]] = stop
+		mu.Unlock()
+		go fakeReply(&mu, kv["id"], string(b), stop)
 	}
 }
 
-func fakeServer(t *testing.T) *httptest.Server {
+func fakeReply(mu *sync.Mutex, id, body string, stop chan struct{}) {
+	say := func(lines ...string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, l := range lines {
+			fmt.Printf("@%s %s\n", id, l)
+		}
+	}
+	if strings.Contains(body, "crash") {
+		os.Exit(3)
+	}
+	if strings.Contains(body, "slow") {
+		time.Sleep(300 * time.Millisecond)
+	}
+	if strings.Contains(body, "toolong") {
+		say("P prompt=2000 cached=0 us=0", "E context gen=0 think=0 us=0")
+		return
+	}
+	say("P prompt=5 cached=0 us=1", "T 5 s "+fmt.Sprintf("%x", tokText), "T 6 n 6869")
+	if i := strings.Index(body, "echo "); i >= 0 { // a reply of its own, token by token
+		for range 200 {
+			say("T 6 n " + fmt.Sprintf("%x", body[i+5:i+6]))
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	if strings.Contains(body, "pause") {
+		time.Sleep(300 * time.Millisecond)
+	}
+	if strings.Contains(body, "forever") {
+		<-stop
+		say("E cancel gen=1 think=0 us=1")
+		return
+	}
+	if strings.Contains(body, "broken") {
+		say("E error gen=1 think=0 us=1")
+		return
+	}
+	say("T 7 s "+fmt.Sprintf("%x", tokEnd), "E stop gen=3 think=0 us=1")
+}
+
+func fakeEngine(t *testing.T) *Engine {
 	t.Helper()
 	exe, err := filepath.Abs(os.Args[0])
 	if err != nil {
@@ -68,6 +112,88 @@ func fakeServer(t *testing.T) *httptest.Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
+	return e
+}
+
+func TestInterleaved(t *testing.T) {
+	e := fakeEngine(t)
+	if e.Lanes != 3 {
+		t.Fatalf("lanes %d", e.Lanes)
+	}
+	var wg sync.WaitGroup
+	for _, c := range "abcdefgh" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var got strings.Builder
+			res, err := e.Generate(context.Background(), "echo "+string(c), GenParams{}, nil, func(sp bool, b []byte) error {
+				if !sp {
+					got.Write(b)
+				}
+				return nil
+			})
+			if want := "hi" + strings.Repeat(string(c), 200); err != nil || res.Reason != "stop" || got.String() != want {
+				t.Errorf("%c: %v %v %q", c, err, res, got.String())
+			}
+		}()
+	}
+	wg.Wait()
+
+	// a client that goes away stops only its own request; one that doesn't read holds up only itself
+	ctx, cancel := context.WithCancel(context.Background())
+	gone, stuck, release := make(chan error, 1), make(chan error, 1), make(chan struct{})
+	go func() {
+		_, err := e.Generate(ctx, "forever", GenParams{}, nil, func(bool, []byte) error { return nil })
+		gone <- err
+	}()
+	go func() {
+		_, err := e.Generate(context.Background(), "echo x", GenParams{}, nil, func(bool, []byte) error { <-release; return nil })
+		stuck <- err
+	}()
+	for range 5 {
+		if _, err := e.Generate(context.Background(), "x", GenParams{}, nil, func(bool, []byte) error { return nil }); err != nil {
+			t.Error(err)
+		}
+	}
+	cancel()
+	if err := <-gone; !errors.Is(err, context.Canceled) {
+		t.Error(err)
+	}
+	close(release)
+	if err := <-stuck; err != nil {
+		t.Error(err)
+	}
+
+	// when the engine dies, every call ends with an error
+	for range 3 {
+		go func() {
+			_, err := e.Generate(context.Background(), "forever", GenParams{}, nil, func(bool, []byte) error { return nil })
+			gone <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	go func() {
+		_, _ = e.Generate(context.Background(), "crash", GenParams{}, nil, func(bool, []byte) error { return nil })
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if len(e.slots) == 3 { // all lanes are taken: the crash request waits, so crash it from the pipe
+		_ = e.write("G id=z len=5\ncrash")
+	}
+	for range 3 {
+		select {
+		case err := <-gone:
+			if err == nil {
+				t.Error("no error from a dead engine")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a call hangs after the engine died")
+		}
+	}
+}
+
+func fakeServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	e := fakeEngine(t)
 	s := &Server{Model: "m", Engine: e, Log: log.New(io.Discard, "", 0), Defaults: Defaults{Effort: 0.2, Temperature: 1}}
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
