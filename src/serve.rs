@@ -8,7 +8,7 @@
 //!   `X` while a generation runs: stop it
 //! engine -> front end
 //!   `R ctx=N vocab=N eos=ID` once, when the model is loaded
-//!   `P prompt=N cached=N us=N` after the prefill (cached: prompt tokens reused from the previous request)
+//!   `P prompt=N cached=N us=N h=HASH from=live|point|slot|cold` after the prefill (cached: prompt tokens reused)
 //!   `T ID s|n HEX` per generated token (s: control token; HEX: the token's bytes)
 //!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context | error
 //!     (error: the model produced NaN or infinite logits; the reply is cut and the engine drops its cached context)
@@ -17,11 +17,14 @@
 //! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
 //!
 //! Prefix cache. The full-attention K/V only grows, so any prefix of it stays valid. The sliding-window rings and the
-//! convolution state are overwritten as the context advances, so going back needs a snapshot of them. The engine keeps
-//! one, taken two tokens before the end of each prompt. A new prompt then reuses:
-//!   - the whole live context, if the prompt extends it (the client sent back exactly what was generated), or
-//!   - the snapshot, if the prompt extends that (the client re-rendered the reply differently, e.g. without reasoning),
-//!   - nothing otherwise.
+//! convolution state are overwritten as the context advances, so going back needs a copy of them: a restore point. A prompt
+//! continues from whichever reaches deepest into it:
+//!   - the whole live context, if the prompt extends it (the client sent back exactly what was generated),
+//!   - a restore point of the live context, taken two tokens before the end of each prompt (the client re-rendered the reply
+//!     differently, e.g. without reasoning), before the first user message, and where a prompt parted from another one,
+//!   - a restore point of a parked conversation. One is parked when a request would lose its points (prefix.rs), within
+//!     INKSERVE_CACHE_GB of memory (default 4, 0 = off: one conversation, points at prompt ends only),
+//!   - a cartridge: with INKSERVE_CACHE_DIR, the state before the first user message is kept on disk across restarts.
 //!
 //! Thinking budget. After `budget` thinking tokens the engine emits `<|end_message|>` itself, which closes the thinking
 //! block, and bans `<|content_thinking|>` for the rest of the reply. The model then writes text or calls a tool.
@@ -36,13 +39,19 @@
 //! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 3).
 
 use crate::engine::{Drafter, Engine, SampArgs, EXT, VERIFY_BATCH};
+use crate::prefix::{add_point, best_point, common, Cache, Kind, Point};
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
 use std::io::{BufRead, Read, Write};
+use std::sync::Arc;
 use std::time::Instant;
 
-struct Snap { n: usize, data: (Vec<u8>, Vec<u8>) }
+/// shortest system prompt (with tools) worth a restore point, and shortest shared opening past what is cached, in tokens
+const MIN_HEAD: usize = 256;
+const MIN_SPLIT: usize = 1024;
+/// shortest system prompt worth a cartridge on disk
+const MIN_DISK: usize = 1024;
 
 struct Req { max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize, mark: bool }
 
@@ -199,7 +208,7 @@ fn gen_chained(eng: &Engine, sess: &mut Session, live: &mut Vec<u32>, r: &Req, t
 /// The last anchor goes through one decode step at the end, so the state matches plain decoding's (which also feeds the
 /// stop token). The draws differ from `gen_chained`'s (another random stream), with the same distribution.
 #[allow(clippy::too_many_arguments)]
-fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_hi: usize, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer,
+fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi: usize, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer,
               think: u32, end: u32, input: &mut impl BufRead, out: &mut impl Write, gen: &mut usize, think_n: &mut usize) -> &'static str {
     if r.max == 0 { return "length"; }
     let state = eng.max_ctx;                     // the sampler state slots: [thinking, thinking tokens, think banned]
@@ -218,7 +227,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_hi: usize, sess: 
     cb.commit();
     eng.samp.set(None);
     eng.draft_reset();
-    let c0 = (tap_hi + 1).max(q).saturating_sub(1023).min(q);
+    let c0 = (tap_hi + 1).max(q).saturating_sub(1023).max(tap_lo).min(q);
     let cb2 = eng.gpu.cmd();
     eng.encode_draft_commit(d, &cb2, c0, q - c0);
     cb2.commit();
@@ -369,11 +378,14 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
     let tk = Tokenizer::load(&eng.g);
     // The rings reach their full size (one window per slot) now, so a snapshot always has the live layout.
     eng.reserve(EXT.min(ctx - 1), false);
+    let user = special_id(&tk, eng.n_vocab, "<|message_user|>");
     let (think, end) = (special_id(&tk, eng.n_vocab, "<|content_thinking|>"), special_id(&tk, eng.n_vocab, "<|end_message|>"));
     let mut sess = Session::new(&eng, &tk);
     let mut live: Vec<u32> = Vec::new();     // tokens whose state the engine holds, in order
-    let mut snap: Option<Snap> = None;
-    let mut tap_hi = 0usize;                 // the highest position whose tap (DSpark) was written
+    let mut points: Vec<Point> = Vec::new(); // where `live` can be resumed
+    let mut cache = Cache::from_env(&eng, model);
+    // the highest position whose tap (DSpark) was written, and the lowest whose tap is this conversation's
+    let (mut tap_lo, mut tap_hi) = (0usize, 0usize);
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut out = std::io::stdout().lock();
@@ -382,12 +394,12 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
 
     loop {
         let mut line = String::new();
-        if input.read_line(&mut line).unwrap_or(0) == 0 { return; }      // front end gone
+        if input.read_line(&mut line).unwrap_or(0) == 0 { cache.flush(); return; }      // front end gone
         let line = line.trim_end();
         if line.is_empty() || line == "X" { continue; }                    // a stop that arrived after the reply ended
         let r = match parse_req(line) { Ok(r) => r, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } };
         let mut body = vec![0u8; r.len];
-        if input.read_exact(&mut body).is_err() { return; }
+        if input.read_exact(&mut body).is_err() { cache.flush(); return; }
         let toks = if r.mark {
             match tk.encode_marked(&body) { Ok(t) => t, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } }
         } else { tk.encode(&String::from_utf8_lossy(&body), true) };
@@ -397,42 +409,79 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             continue;
         }
 
-        // ---- prefix cache
+        // ---- prefix cache: the live context, or a restore point of it or of a parked conversation, whichever reaches deepest
         let t0 = Instant::now();
-        let cached = if !live.is_empty() && toks.len() > live.len() && toks.starts_with(&live) {
-            live.len()
-        } else if let Some(s) = snap.as_ref().filter(|s| toks.len() > s.n && live.len() >= s.n && toks[..s.n] == live[..s.n]) {
-            eng.restore(&s.data);
-            live.truncate(s.n);
-            sess.n_past = s.n;
-            s.n
+        let n = toks.len();
+        let whole = !live.is_empty() && n > live.len() && toks.starts_with(&live);
+        let in_live = if whole { live.len() } else { best_point(&points, &live, &toks).map_or(0, |p| p.n) };
+        // where this prompt parts from what is known: worth a restore point, others may share that opening too
+        let parts = if cache.on() { common(&live, &toks).max(cache.shared(&toks)) } else { 0 };
+        let mut found = cache.find(&toks, in_live);
+        if cache.from_disk(&eng, &toks, found.map_or(in_live, |f| f.1)) { found = cache.find(&toks, in_live); }
+        let taken = found.map(|(i, k)| cache.take(i, k));
+        // this request would lose a restore point of the live conversation (it is another one, or goes back): park it
+        let keep = if taken.is_some() { 0 } else { in_live };
+        if cache.on() && points.iter().any(|p| p.n > keep) && !whole {
+            if sess.n_past == live.len() { add_point(&mut points, Point { n: live.len(), kind: Kind::End, state: Arc::new(eng.snapshot()) }); }
+            cache.park(&eng, &live, &points);
+        }
+        let (cached, from) = if let Some(l) = taken {
+            let k = found.unwrap().1;
+            sess = Session::new(&eng, &tk);
+            points = l.apply(&eng);
+            sess.n_past = k;
+            (tap_lo, tap_hi) = (k, k.saturating_sub(1));        // the tap ring holds another conversation's
+            (k, "slot")
+        } else if whole {
+            (in_live, "live")
+        } else if in_live > 0 {
+            eng.restore(&points.iter().find(|p| p.n == in_live).unwrap().state);
+            sess.n_past = in_live;
+            (in_live, "point")
         } else {
             sess = Session::new(&eng, &tk);
-            live.clear();
-            snap = None;
-            tap_hi = 0;
-            0
+            (tap_lo, tap_hi) = (0, 0);
+            (0, "cold")
         };
-        let n = toks.len();
+        points.retain(|p| p.n <= cached);
+        live.clear();
+        live.extend_from_slice(&toks[..cached]);
         eng.clear_bad_logits();
         eng.tap_from.set(n.saturating_sub(1024));
+        let mut new_head = None;
         if std::env::var("INKSERVE_DEBUG").as_deref() == Ok("nosplit") {
-            // test hook: the whole uncached prompt as one prefill, no snapshot (the reference for proto_test.py)
+            // test hook: the whole uncached prompt as one prefill, no points (the reference for proto_test.py)
             feed(&eng, &mut sess, &toks[cached..]);
-        } else if n - cached >= 3 {
-            // snapshot two tokens before the end, then prefill those two: prefill results don't depend on where the
-            // prompt is split, so this matches a whole-prompt prefill bit for bit
-            feed(&eng, &mut sess, &toks[cached..n - 2]);
-            snap = Some(Snap { n: n - 2, data: eng.snapshot() });
-            feed(&eng, &mut sess, &toks[n - 2..]);
         } else {
-            feed(&eng, &mut sess, &toks[cached..]);
+            // Restore points: two tokens before the end, where the prompt parts from other conversations, and before the first
+            // user message (system prompt and tools, which other conversations share). Prefill results don't depend on where a
+            // prompt is split, so this matches a whole-prompt prefill bit for bit. Pieces are 2 tokens or more: feed() sends a
+            // single one through a decode step, whose rounding differs.
+            let mut cuts: Vec<(usize, Kind)> = Vec::new();
+            if n - cached >= 3 { cuts.push((n - 2, Kind::Last)); }
+            if cache.on() {
+                let head = toks.iter().position(|&t| t == user).unwrap_or(0);
+                for (c, kind) in [(parts, Kind::Split), (head, Kind::Head)] {
+                    let long = if kind == Kind::Head { c >= MIN_HEAD } else { c >= cached + MIN_SPLIT };
+                    if long && c >= cached + 2 && cuts.iter().all(|&(d, _)| c + 2 <= d || d + 2 <= c) && c + 2 <= n { cuts.push((c, kind)); }
+                }
+                cuts.sort_by_key(|c| c.0);
+            }
+            let mut at = cached;
+            for (c, kind) in cuts {
+                feed(&eng, &mut sess, &toks[at..c]);
+                let p = Point { n: c, kind, state: Arc::new(eng.snapshot()) };
+                if kind == Kind::Head { new_head = Some(p.clone()); }
+                add_point(&mut points, p);
+                at = c;
+            }
+            feed(&eng, &mut sess, &toks[at..]);
         }
         live.extend_from_slice(&toks[cached..]);
         tap_hi = tap_hi.max(n - 1);
         // h: a hash of the last position's logits, so tests can compare prefill paths bit for bit
         let h = eng.logits().iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
-        writeln!(out, "P prompt={n} cached={cached} us={} h={h:016x}", t0.elapsed().as_micros()).unwrap();
+        writeln!(out, "P prompt={n} cached={cached} us={} h={h:016x} from={from}", t0.elapsed().as_micros()).unwrap();
         out.flush().unwrap();
 
         // ---- generation, one step at a time (the logits come back to the CPU for sampling and the budget)
@@ -446,7 +495,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         let (mut t_pick, mut t_feed) = (0f64, 0f64);
         let reason = if let (true, Some(d)) = (gpu, dspark.as_ref()) {
             eng.ensure_batch(VERIFY_BATCH);      // the verify pass runs in the batch arena
-            gen_dspark(&eng, d, depth, tap_hi, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
+            gen_dspark(&eng, d, depth, tap_lo, tap_hi, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
         } else if gpu {
             gen_chained(&eng, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
         } else { loop {
@@ -478,8 +527,8 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             eng.scrub();
             sess = Session::new(&eng, &tk);
             live.clear();
-            snap = None;
-            tap_hi = 0;
+            points.clear();
+            (tap_lo, tap_hi) = (0, 0);
         }
         if prof && gen > 0 {
             eprintln!("[serve prof] ctx={} gen={gen} pick={:.3}ms feed={:.3}ms per token, total {:.3}ms", sess.n_past, t_pick * 1e3 / gen as f64,
@@ -487,5 +536,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         }
         writeln!(out, "E {reason} gen={gen} think={think_n} us={}", t1.elapsed().as_micros()).unwrap();
         out.flush().unwrap();
+        // a new system prompt: save it as a cartridge, now that the reply is out
+        if let Some(p) = new_head.filter(|p| p.n >= MIN_DISK && reason != "error") { cache.to_disk(&eng, &toks, &p); }
     }
 }

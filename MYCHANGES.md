@@ -157,7 +157,7 @@ Stock erisinky's chained decoding is greedy. This part draws each token on the G
 
 `src/serve.rs` is a new file. It adds `inkling serve`, a long-lived engine that inkserve drives over stdin and stdout. See inkserve/ARCHITECTURE.md → Engine protocol.
 - the line protocol (`G` / `X` in; `R` / `P` / `T` / `E` / `F` out)
-- **Prefix cache:** reuse the live context, or a snapshot taken two tokens before each prompt's end
+- **Prefix cache:** reuse the live context or a restore point; conversations that take turns are parked in memory, and system prompts can be kept on disk (`src/prefix.rs`, inkserve/ARCHITECTURE.md → Prefix cache)
 - the thinking budget
 - **Two sampling paths:** `gen_chained` (part 4) and a CPU sampler for top-k / top-p (`Pick`)
 - cancel, and the token and context limits

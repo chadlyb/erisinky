@@ -52,6 +52,9 @@ inkserve -listen 127.0.0.1:8045 -engine ~/erisinky-eval/src/target/release/inkli
 | `-temperature`, `-top-p`, `-top-k` | 1.0, 1.0, 0 | default sampling (the model's own defaults). With top-p or top-k set, sampling moves to the CPU, ~1 ms per token slower (ARCHITECTURE.md → Sampling) |
 | `-max-tokens` | 0 | default reply limit (0: up to the end of the context) |
 | `-dspark` | off | path to `Inkling-2-Mini-dspark.gguf`: speculative decoding with the drafter. It's exact in distribution, and about 3% faster on agent replies (0.95–1.15× by prompt; DSPARK.md → DSpark in the engine's serve loop). It applies to the default sampling path (no top-k / top-p) |
+| `-cache-gb` | 4 | memory for parked conversations and shared openings, in GiB. 0 keeps only the live conversation (ARCHITECTURE.md → Prefix cache) |
+| `-cache-dir` | off | a private folder (0700) for system-prompt cartridges, which survive restarts. They hold prompt contents |
+| `-cache-disk-gb` | 8 | disk limit for `-cache-dir`, in GiB |
 
 Per request, it reads:
 - `reasoning_effort`, or `chat_template_kwargs.reasoning_effort`
@@ -79,6 +82,7 @@ After a catalog change, restart m5ctl with `pkill -f "m5ctl serve"`. launchd sta
 
 - `go test ./...`: the template against [testdata/golden.json](testdata/golden.json) (rendered by `transformers` from the model's own `chat_template.jinja`; regenerate with [testdata/golden.py](testdata/golden.py)), plus the output parser.
 - [engine/proto_test.py](engine/proto_test.py): the engine protocol on the Mac. It checks the prefix cache's paths against a whole-prompt prefill (logit hashes must match) and the thinking budget. Run it once more with `INKSERVE_CPU_SAMPLE=1` for the CPU sampler.
+- [engine/prefix_test.py](engine/prefix_test.py): parked conversations and cartridges. Interleaved conversations must give the logits and tokens of a whole-prompt prefill; damaged, foreign and oversized cartridges must be refused.
 - [engine/sample_test.py](engine/sample_test.py): the GPU sampler against the CPU one. It checks seeds, greedy output, the first token's distribution at temperatures 1 and 2, and the budget.
 - With `INKSERVE_TEST_REF=Inkling-2-Mini-dspark.gguf`, both engine tests run the engine with DSpark.
 - [testdata/e2e.py](testdata/e2e.py): HTTP end to end against a running server. It covers plain and streamed replies, tool calls, the cache across an agent turn, the budget, stop strings, disconnects and errors.
