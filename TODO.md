@@ -2,10 +2,6 @@
 
 Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md).
 
-## Blocking
-
-- **License on upstream `main`.** This repository builds on erisinky's commit `d1d5263` ("License under GPL-3.0-or-later"). That commit is on the upstream branch `gpl-license` and in upstream pull request #1, not yet on `main` (checked 2026-11-23). Watch for it to reach `main`, or ask the author whether the branch is final.
-
 ## Next
 
 - **Optional: `attn-q6-out-q6`:** +6.4% decode, with drift at omlx oQ4e's level. Worth it if that speed matters more than the drift (NATIVE.md).
@@ -18,7 +14,6 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md).
   - the NV4 down projection reaches only ~370 GB/s
   - try a 16-entry LUT for FP4 against the bit trick, and a 32-lanes-per-superblock `dot_q4k` (it has the same ragged tail at K = 2304)
   - check once on the GPU that subnormal halves (FP4 ±0.5, small E4M3 codes) aren't flushed to zero. Drift at the noise floor suggests they aren't.
-- **inky's other engine fix** (robotgamedevelopers/inky `79c5157`): zero the sliding-window K/V scratch at the start of each prefill (`k_zero`), since a zero attention weight doesn't cancel a NaN left there. Its one-token prefill fix (`715c0b6`) matches upstream pull request #2, merged here.
 - **Drift past 3K tokens** for `native-q8rest-o6`. It needs a reference tool with a larger context; erisinky's README tests only to ~16K.
 
 ## Later
