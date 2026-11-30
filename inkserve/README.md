@@ -48,7 +48,7 @@ inkserve -listen 127.0.0.1:8045 -engine ~/erisinky-eval/src/target/release/inkli
 | `-name` | `inkling-erisinky` | model id the API reports and accepts |
 | `-ctx` | 131072 | context length in tokens |
 | `-effort` | `high` | default reasoning effort |
-| `-budget` | 8192 | default thinking budget in tokens (0: none) |
+| `-budget` | 8192 | default thinking budget in tokens (0: no limit) |
 | `-temperature`, `-top-p`, `-top-k` | 1.0, 1.0, 0 | default sampling (the model's own defaults). With top-p or top-k set, sampling moves to the CPU, ~1 ms per token slower (ARCHITECTURE.md → Sampling) |
 | `-max-tokens` | 0 | default reply limit (0: up to the end of the context) |
 | `-dspark` | off | path to `Inkling-2-Mini-dspark.gguf`: speculative decoding with the drafter. It's exact in distribution, and about 3% faster on agent replies (0.95–1.15× by prompt; DSPARK.md → DSpark in the engine's serve loop). It applies to the default sampling path (no top-k / top-p) |
@@ -57,8 +57,8 @@ inkserve -listen 127.0.0.1:8045 -engine ~/erisinky-eval/src/target/release/inkli
 | `-cache-disk-gb` | 8 | disk limit for `-cache-dir`, in GiB |
 
 Per request, it reads:
-- `reasoning_effort`, or `chat_template_kwargs.reasoning_effort`
-- `thinking_budget` (omlx's name) or `thinking_budget_tokens` (LM Studio's name)
+- `reasoning_effort`, or `chat_template_kwargs.reasoning_effort`. `none` doesn't turn thinking off: the model still thinks, about as long as at `low` (its model card says so)
+- `thinking_budget` (omlx's name) or `thinking_budget_tokens` (LM Studio's name). `1` turns thinking off in effect: one thinking token, then the answer or tool call. `0` means no limit
 - `max_tokens` or `max_completion_tokens`
 - `temperature`, `top_p`, `top_k`, `seed` and `stop`
 - `tools`, plus `tool_choice` of `auto` or `none`
