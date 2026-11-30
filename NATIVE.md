@@ -65,7 +65,7 @@ The gscale tensors live in the mapped GGUF, so kernels read them through the wei
 
 Decode is bandwidth-bound, and the lane layout decides how well the reads stream. The decode kernels for NV4, MX8 and Q8_0 give **4 lanes to each block**: each lane reads 4 code bytes (NV4) or 8 values (MX8, Q8_0), and a simdgroup covers 8 blocks per pass. A lane decodes 8 FP4 weights with two `half4` bit-tricks (`fp4x8`) and both E4M3 scales at once (`e4m3f2`). `NV4_K` is applied once per row, with the expert's global scale. The down projection keeps its flattened (expert, block) items, 8 per pass.
 
-Measured on an M5 (decode step at position 1200, erisinky's `prof`; raw: `notes/raw/kernel-tune-20261123.txt`):
+Measured on an M5 Max (decode step at position 1200, erisinky's `prof`; raw: `notes/raw/kernel-tune-20261123.txt`):
 
 | Kernel class | One block per lane | 4 lanes per block |
 |---|---|---|

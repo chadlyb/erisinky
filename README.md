@@ -10,7 +10,7 @@ prefill fix), plus my changes:
 - **the release's own NVFP4 / MXFP8 expert weights**, and Q8_0 attention, for predictions much closer to the release
   (top-1 agreement with a near-lossless reference ~95%, against 85–89% for Q4_K_M)
 - **tuned decode kernels and sampling on the GPU:** served decode at 89 / 79 / 63 tok/s at ~1K / 11K / 35K context on an
-  M5
+  M5 Max
 - **`inkling serve`** with a prefix cache, and [inkserve](inkserve/README.md), an OpenAI-style server for agent harnesses
 - **DSpark speculative decoding**, opt-in: exact, but only ~3% faster on agent text
 
