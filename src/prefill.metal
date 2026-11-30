@@ -35,9 +35,15 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         device const uchar * b = row + (k0 / 32) * 18;
         const uint hp = (k0 % 32) / 16;
         const float s = e4m3f(b[hp]) * NV4_K;
-        device const packed_uchar4 * q4 = (device const packed_uchar4 *) (b + 2);
+        // four codes a word: the sign and magnitude bits of each placed into a half (as fp4f), two halves a word
+        // 16-bit loads: a block is 18 bytes, so its codes are only 2-byte aligned (a 32-bit load there reads the wrong bytes)
+        device const ushort * p = (device const ushort *) (b + 2);
         thread half4 * o = (thread half4 *) out;
-        for (int i = 0; i < 4; i++) { const uchar4 q = uchar4(q4[i]); o[i] = half4(fp4f4(hp ? q >> 4 : q & 0xF) * s); }
+        for (int i = 0; i < 4; i++) {
+            const uint u = (uint(p[2 * i]) | (uint(p[2 * i + 1]) << 16)) >> (hp * 4), lo = (u & 0xFu) | ((u & 0xF00u) << 8), hi = ((u >> 16) & 0xFu) | ((u >> 8) & 0xF0000u);
+            const half4 h = half4(as_type<half2>(((lo & 0x00080008u) << 12) | ((lo & 0x00070007u) << 9)), as_type<half2>(((hi & 0x00080008u) << 12) | ((hi & 0x00070007u) << 9)));
+            o[i] = half4(float4(h) * s);
+        }
         return;
     }
     if (wtype == 201) {         // MX8: e4m3 * a power of two
@@ -1762,7 +1768,10 @@ struct MoeGemmHArgs {
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
     uint gs_lo, gs_hi, pad0, pad1;
 };
-template <int NSG>
+// WT: the weights' type, SITU: gate/up or down, as constants. The staging loop is latency-bound, and code for formats a kernel
+// doesn't read still costs it registers and branches (6-8% of a prefill with every format in one kernel). WT = 0: any type,
+// either use, decided at run time.
+template <int NSG, uint WT, uint SITU>
 kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1772,7 +1781,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     const uint e = tl[0], as0 = tl[1], cnt = tl[2], ts0 = sg * 16;
     const bool on = ts0 < cnt;
     const int nt = on ? min(16, (int) (cnt - ts0)) : 0;
-    const uint K = a.K;
+    const uint K = a.K, wt = WT ? WT : a.wtype;
+    const bool situ = WT ? SITU != 0 : a.situ != 0;
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(HB_K, HB_M));
     auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(HB_K, HB_M));
     auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0)) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
@@ -1780,23 +1790,23 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
-    const uint wrow = a.situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
+    const uint wrow = situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
     device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
     WHead wh; half4 wv[4];
-    if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
+    if (wact) { wstage(wr, wt, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint buf = 0;
     for (uint k0 = 0; k0 < K; k0 += HB_K) {
         const bool more = k0 + HB_K < K;
-        if (more && wact) wstage(wr, a.wtype, k0 + HB_K, hp, wh, wv);
+        if (more && wact) wstage(wr, wt, k0 + HB_K, hp, wh, wv);
         if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
         if (more && wact) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
     if (!on) return;
-    if (a.wtype == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
-    if (!a.situ) {
+    if (wt == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
+    if (!situ) {
         device half * yd = (device half *) (A + a.out_off);
         for (short q = 0; q < 8; ++q) {
             const auto ix = cT.get_multidimensional_index(4 * q);
@@ -1818,8 +1828,11 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         }
     }
 }
-template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+#define MOE_SG(NSG, name, WT, SITU) template [[host_name(name)]] kernel void k_moe_sg<NSG, WT, SITU>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+MOE_SG(8, "k_moe_sg8", 0, 0) MOE_SG(4, "k_moe_sg4", 0, 0)
+// Engine::moe_sg picks these by name: k_moe_sg<NSG>_<type>_<situ>
+#define MOE_SG_T(WT) MOE_SG(8, "k_moe_sg8_" #WT "_1", WT, 1) MOE_SG(4, "k_moe_sg4_" #WT "_1", WT, 1) MOE_SG(8, "k_moe_sg8_" #WT "_0", WT, 0) MOE_SG(4, "k_moe_sg4_" #WT "_0", WT, 0)
+MOE_SG_T(12) MOE_SG_T(8) MOE_SG_T(6) MOE_SG_T(200) MOE_SG_T(201)
 
 // ---- loop controllers, gain/forget GEMM with the apply fused into the epilogue (fp16 path).
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).

@@ -572,6 +572,9 @@ impl Engine {
         };
         let mut eng = eng;
         eng.ensure_batch(64);
+        if eng.hgemm {     // compile the MoE kernels of this model's formats now, not in the first prefill
+            for l in &eng.layers { for (base, ..) in MOE_CLS { eng.gpu.pso(&Self::moe_sg(base, l.gu.ty, true)); eng.gpu.pso(&Self::moe_sg(base, l.dn.ty, false)); } }
+        }
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
         if !ok {
@@ -1558,6 +1561,7 @@ impl Engine {
                 self.bind(&e);
                 for l in &self.layers {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                        let name = Self::moe_sg(name, if which == 0 { l.gu.ty } else { l.dn.ty }, which == 0);
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
@@ -1569,7 +1573,7 @@ impl Engine {
                             out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                             gs_lo: l.dn.gs as u32, gs_hi: (l.dn.gs >> 32) as u32, pad: [0; 2],
                         } };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                        e.pso(&self.gpu.pso(&name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
                     }
                     e.barrier();
@@ -1676,6 +1680,10 @@ impl Engine {
     /// The routed-expert FFN of a batched pass: from the top-k selection (b.sel) and the FFN input to the expert sum
     /// in b.ffn_y. Small T with NV4/MX8 experts takes the union kernels; otherwise the tiled path. `x`: the f32 FFN
     /// input (the non-fp16 fallback only).
+    /// the prefill MoE kernel compiled for experts of type `ty` (gate/up with `situ`, else down), or the one that reads any type
+    fn moe_sg(base: &str, ty: u32, situ: bool) -> String {
+        match ty { T_Q4_K | T_Q8_0 | T_Q5_0 | T_NV4 | T_MX8 if std::env::var_os("INK_GENERIC_MOE").is_none() => format!("{base}_{ty}_{}", situ as u32), _ => base.to_string() }
+    }
     fn moe_ffn(&self, e: &Enc, l: &Layer, b: BArena, t: usize, ts: usize, x: u32) {
         let n = t - ts;
         let nn_ = n as u32;
@@ -1720,26 +1728,28 @@ impl Engine {
                 // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                        let name = Self::moe_sg(name, l.gu.ty, true);
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                             gs_lo: l.gu.gs as u32, gs_hi: (l.gu.gs >> 32) as u32, pad: [0; 2],
                         };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                        e.pso(&self.gpu.pso(&name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
                     }
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                        let name = Self::moe_sg(name, l.dn.ty, false);
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                             wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                             gs_lo: l.dn.gs as u32, gs_hi: (l.dn.gs >> 32) as u32, pad: [0; 2],
                         };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
+                        e.pso(&self.gpu.pso(&name)); e.bytes(&d, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
                     }
                     e.barrier();
