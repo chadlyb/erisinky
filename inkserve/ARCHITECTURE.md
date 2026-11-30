@@ -19,7 +19,7 @@ It's line-based, with one request at a time:
 | ← engine | `R ctx= vocab= eos=` | loaded (once) |
 | ← engine | `P prompt= cached= us= h= from=` | prefill done; `h` hashes the last logits, for tests |
 | ← engine | `T ID s\|n HEX` | one token: control (`s`) or text (`n`), its bytes in hex |
-| ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel`, `context` or `error` (invalid logits) |
+| ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel`, `context` or `error` (a GPU command failed, or invalid logits) |
 | ← engine | `F MESSAGE` | malformed request |
 
 The engine tokenizes, so inkserve never needs the vocabulary. Hex keeps token bytes (which may split a UTF-8 character) safe in a line protocol.

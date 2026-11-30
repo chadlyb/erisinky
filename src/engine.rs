@@ -1323,9 +1323,23 @@ impl Engine {
     }
     /// the spare token slot k_argmax2 and k_slse set when they see invalid logits (NaN or infinite); it stays set until cleared
     fn bad_slot(&self) -> u32 { (self.max_ctx + 12) as u32 }
-    pub fn clear_bad_logits(&self) { self.set_tokens(self.max_ctx + 12, &[0]); }
-    /// whether any sampled or argmax step since clear_bad_logits had invalid logits (read after the step completes)
-    pub fn bad_logits(&self) -> bool { self.token_at(self.max_ctx + 12) != 0 }
+    /// Whether the GPU still takes work after a failure: macOS can refuse everything from a process that caused several.
+    /// Overwrites a logit. GPU idle.
+    pub fn gpu_works(&self) -> bool {
+        clear_gpu_failed();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        e.pso(&self.gpu.pso("k_zero")); e.bytes(&[self.ar.logits, 1u32], 5); e.dispatch((1, 1, 1), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        !gpu_failed()
+    }
+    pub fn clear_bad_logits(&self) { self.set_tokens(self.max_ctx + 12, &[0]); clear_gpu_failed(); }
+    /// whether, since clear_bad_logits, any sampled or argmax step had invalid logits or any GPU command failed (read after the
+    /// step completes)
+    pub fn bad_logits(&self) -> bool { self.token_at(self.max_ctx + 12) != 0 || gpu_failed() }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }

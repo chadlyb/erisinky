@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -257,16 +259,19 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatRequest, id string, created int64,
 	prompt string, params GenParams, parser *Parser, start time.Time) {
 	fl, _ := w.(http.Flusher)
-	started := false
-	send := func(v any) error {
+	var mu sync.Mutex // keep-alives come from another goroutine
+	started, last := false, time.Now()
+	write := func(line string) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if !started {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.WriteHeader(http.StatusOK)
 			started = true
 		}
-		b, _ := json.Marshal(v)
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		last = time.Now()
+		if _, err := io.WriteString(w, line); err != nil {
 			return err
 		}
 		if fl != nil {
@@ -274,6 +279,18 @@ func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatReq
 		}
 		return nil
 	}
+	send := func(v any) error {
+		b, _ := json.Marshal(v)
+		return write("data: " + string(b) + "\n\n")
+	}
+	// While nothing else is sent (queued behind other requests, a long prompt, a long tool call), an SSE comment every
+	// keepAlive keeps clients and proxies from timing out. After the first one, errors arrive in the stream.
+	stopAlive := keepAlives(func() time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return time.Since(last)
+	}, func() { _ = write(": keep-alive\n\n") })
+	defer stopAlive()
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.Model,
 			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
@@ -315,6 +332,7 @@ func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatReq
 		}
 		return nil
 	})
+	stopAlive() // from here on `started` is this goroutine's alone
 	_ = emit(parser.Push(true, []byte(tokEnd)))
 	s.logRequest(res, err, start, parser)
 	if err == nil && res.Reason == "context" {
@@ -338,10 +356,36 @@ func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatReq
 		_ = send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.Model,
 			"choices": []any{}, "usage": makeUsage(res)})
 	}
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	if fl != nil {
-		fl.Flush()
-	}
+	_ = write("data: [DONE]\n\n")
+}
+
+// keepAlive is how long a stream may stay silent.
+var keepAlive = 5 * time.Second
+
+// keepAlives calls ping whenever idle reports keepAlive or more, until the returned function is called. That function
+// returns once no ping is running or will run: the handler must not write after it returns.
+func keepAlives(idle func() time.Duration, ping func()) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(done)
+		t := time.NewTimer(keepAlive)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				wait := keepAlive - idle()
+				if wait <= 0 {
+					ping()
+					wait = keepAlive
+				}
+				t.Reset(wait)
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(quit) }); <-done }
 }
 
 func (s *Server) logRequest(res GenResult, err error, start time.Time, p *Parser) {

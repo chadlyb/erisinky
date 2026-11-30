@@ -11,7 +11,8 @@
 //!   `P prompt=N cached=N us=N h=HASH from=live|point|slot|cold` after the prefill (cached: prompt tokens reused)
 //!   `T ID s|n HEX` per generated token (s: control token; HEX: the token's bytes)
 //!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context | error
-//!     (error: the model produced NaN or infinite logits; the reply is cut and the engine drops its cached context)
+//!     (error: a GPU command failed or the logits were NaN or infinite; the reply is cut and the engine drops its cached context.
+//!     If the GPU then refuses even a trivial command, the engine exits with status 1)
 //!   `F MESSAGE` for a malformed request
 //!
 //! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
@@ -495,14 +496,14 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         let gpu = r.top_k == 0 && r.top_p >= 1.0 && !eng.tier_on() && std::env::var("INKSERVE_CPU_SAMPLE").is_err();
         let prof = std::env::var("INKSERVE_PROF").is_ok();
         let (mut t_pick, mut t_feed) = (0f64, 0f64);
-        let reason = if let (true, Some(d)) = (gpu, dspark.as_ref()) {
+        let reason = if eng.bad_logits() { "error" } else if let (true, Some(d)) = (gpu, dspark.as_ref()) {
             eng.ensure_batch(VERIFY_BATCH);      // the verify pass runs in the batch arena
             gen_dspark(&eng, d, depth, tap_lo, tap_hi, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
         } else if gpu {
             gen_chained(&eng, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
         } else { loop {
             if gen >= r.max || sess.n_past + 2 >= eng.max_ctx { break "length"; }
-            if eng.logits().iter().any(|x| !x.is_finite()) { break "error"; }
+            if eng.bad_logits() || eng.logits().iter().any(|x| !x.is_finite()) { break "error"; }
             let tok = if thinking && r.budget > 0 && think_n >= r.budget {
                 budget_hit = true;
                 end
@@ -524,7 +525,9 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             if cancelled(&mut input) { break "cancel"; }
         } };
         tap_hi = tap_hi.max(sess.n_past.saturating_sub(1));
-        if reason == "error" {
+        // also when the step after the last token failed: the reply is fine, the state it left is not
+        let lost = crate::metal::gpu_failed();
+        if reason == "error" || eng.bad_logits() {
             // the K/V cache, the conv state and the snapshot may hold the NaNs: the next request starts from nothing
             eng.scrub();
             sess = Session::new(&eng, &tk);
@@ -538,7 +541,12 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         }
         writeln!(out, "E {reason} gen={gen} think={think_n} us={}", t1.elapsed().as_micros()).unwrap();
         out.flush().unwrap();
+        if lost && !eng.gpu_works() {
+            eprintln!("[serve] the GPU refuses this process's work: exiting, for a restart");
+            cache.flush();
+            std::process::exit(1);
+        }
         // a new system prompt: save it as a cartridge, now that the reply is out
-        if let Some(p) = new_head.filter(|p| p.n >= MIN_DISK && reason != "error") { cache.to_disk(&eng, &toks, &p); }
+        if let Some(p) = new_head.filter(|p| p.n >= MIN_DISK && !points.is_empty()) { cache.to_disk(&eng, &toks, &p); }
     }
 }
