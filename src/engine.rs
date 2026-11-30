@@ -707,7 +707,7 @@ impl Engine {
     fn split_target() -> usize {
         std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| SPLITS.load(std::sync::atomic::Ordering::Relaxed))
     }
-    /// Measured on a 40-core M5 Max with native-q8rest-o6 (2026-11-29), decode at 5K / 19K / 54K: 8 splits 85 / 73 / 55 tok/s,
+    /// Measured on an M5 Max with native-q8rest-o6 (2026-11-29), decode at 5K / 19K / 54K: 8 splits 85 / 73 / 55 tok/s,
     /// 24 splits 88 / 82 / 70; 16, 20, 28 and 32 are slower. Smaller GPUs keep erisinky's 8 until measured.
     fn default_splits(gpu: &str) -> usize { if gpu.starts_with("Apple M5 Max") { 24 } else { 8 } }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
