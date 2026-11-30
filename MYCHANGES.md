@@ -226,4 +226,4 @@ The Go server is a separate program, in `inkserve/`. The weight converter is in 
 
 ### Offering parts upstream
 
-Parts 1, 2 and 4 are self-contained and useful to anyone running erisinky on the release's weights. Part 3 rides along with 1 and 2. Parts 6 and 7 are larger and tied to speculative decoding. They make sense upstream only if erisinky wants DSpark or batched decoding. inky's "lanes" work overlaps part 6. Nothing can be offered until the license question is settled (TODO.md → Blocking).
+Parts 1, 2 and 4 are self-contained and useful to anyone running erisinky on the release's weights. Part 3 rides along with 1 and 2. Parts 6 and 7 are larger and tied to speculative decoding. They make sense upstream only if erisinky wants DSpark or batched decoding. inky's "lanes" work overlaps part 6. The license question is settled: erisinky's `main` contains `d1d5263` (checked 2026-11-29).

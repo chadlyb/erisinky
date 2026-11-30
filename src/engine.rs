@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -71,6 +71,7 @@ const KV_CAP0: usize = 64;
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
 pub const MAX_SPLIT: usize = 256;
+static SPLITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8);      // Engine::split_target
 
 /// kernel classes, for skip-mask profiling
 pub const CLS_NAMES: &[&str] = &["embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router", "moe_gu", "moe_down",
@@ -509,6 +510,7 @@ impl Engine {
         let src = format!("{}{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("bench_kernels.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
+        SPLITS.store(Self::default_splits(&gpu.dev.name().to_string()), std::sync::atomic::Ordering::Relaxed);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
@@ -701,7 +703,13 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
     }
-    fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize) }
+    /// splits of a decode attention per K/V head: INK_SPLITS, else the GPU's best (default_splits)
+    fn split_target() -> usize {
+        std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| SPLITS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    /// Measured on a 40-core M5 Max with native-q8rest-o6 (2026-11-29), decode at 5K / 19K / 54K: 8 splits 85 / 73 / 55 tok/s,
+    /// 24 splits 88 / 82 / 70; 16, 20, 28 and 32 are slower. Smaller GPUs keep erisinky's 8 until measured.
+    fn default_splits(gpu: &str) -> usize { if gpu.starts_with("Apple M5 Max") { 24 } else { 8 } }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
     fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
