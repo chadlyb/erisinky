@@ -1021,6 +1021,33 @@ impl Engine {
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
         }
     }
+    pub fn has_tier(&self) -> bool { self.tier.is_some() }
+    pub fn gpu_name(&self) -> String { self.gpu.dev.name().to_string() }
+    /// sizes of snapshot()'s two parts
+    pub fn state_bytes(&self) -> (usize, usize) { (self.cs.length(), self.kv_swa.borrow().length()) }
+    /// (slot, K|V, group) row blocks of the full-attention cache
+    fn full_blocks(&self) -> usize { self.slot_kind.iter().filter(|k| !k.0).count() * 2 * NKV }
+    /// bytes of the full-attention K/V rows of `n` positions
+    pub fn full_bytes(&self, n: usize) -> usize { self.full_blocks() * n * HD * self.kvb }
+    /// The full-attention K/V rows of positions 0..n, block after block. GPU idle, no disk tier.
+    pub fn save_full(&self, n: usize) -> Vec<u8> {
+        let (cap, row) = (self.full_cap.get(), HD * self.kvb);
+        assert!(n <= cap && self.tier.is_none());
+        let kv = self.kv_full.borrow();
+        let src = kv.contents().as_ptr() as *const u8;
+        let mut out = Vec::with_capacity(self.full_bytes(n));
+        for b in 0..self.full_blocks() { out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add(b * cap * row), n * row) }); }
+        out
+    }
+    /// Put back the first `n` of the `have` positions save_full(have) returned. GPU idle, no disk tier.
+    pub fn load_full(&self, data: &[u8], have: usize, n: usize) {
+        assert!(n <= have && data.len() == self.full_bytes(have) && self.tier.is_none());
+        self.reserve(n + 1, true);
+        let (cap, row) = (self.full_cap.get(), HD * self.kvb);
+        let kv = self.kv_full.borrow();
+        let dst = kv.contents().as_ptr() as *mut u8;
+        for b in 0..self.full_blocks() { unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(b * have * row), dst.add(b * cap * row), n * row); } }
+    }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary
     /// key (mean of the evicted keys and values, score bias ln(count)). Returns (far keys, kept per group).

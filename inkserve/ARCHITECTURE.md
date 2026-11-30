@@ -17,7 +17,7 @@ It's line-based, with one request at a time:
 | → engine | `G max= temp= top_p= top_k= seed= budget= mark= len=N` + N bytes | generate from this prompt text. With `mark=1` (inkserve) only control tokens right after a 0xFF byte count, and text that spells one stays text; without it every literal control token counts |
 | → engine | `X` | stop the running generation |
 | ← engine | `R ctx= vocab= eos=` | loaded (once) |
-| ← engine | `P prompt= cached= us= h=` | prefill done; `h` hashes the last logits, for tests |
+| ← engine | `P prompt= cached= us= h= from=` | prefill done; `h` hashes the last logits, for tests |
 | ← engine | `T ID s\|n HEX` | one token: control (`s`) or text (`n`), its bytes in hex |
 | ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel`, `context` or `error` (invalid logits) |
 | ← engine | `F MESSAGE` | malformed request |
@@ -30,10 +30,22 @@ Inkling's state per token is the K/V cache plus small recurrent state: convoluti
 - The full-attention K/V only grows, so any prefix of it stays valid.
 - The 40 sliding-window layers keep a 1,024-key ring each, and the convolution state is overwritten as the context advances. Going back needs a copy of those: a **snapshot** (≤160 MiB, from erisinky's `Engine::snapshot`).
 
-The engine keeps the live context's token list and one snapshot, taken two tokens before the end of each prompt. A new prompt reuses:
-1. **the live context,** if the prompt extends it. This happens when the client sends back exactly what the model generated, reasoning included.
-2. **the snapshot,** if the prompt extends that. This happens when the client re-renders the reply differently, for example without the reasoning; the agent harnesses here do that.
-3. **nothing** otherwise: a full prefill.
+A copy of that state together with its position is a **restore point**. The engine ([src/prefix.rs](../src/prefix.rs)) keeps up to a few per conversation:
+- two tokens before the end of each prompt,
+- before the first user message (the system prompt and tools, which other conversations share), if that is 256 tokens or more,
+- where a prompt parts from another conversation, if that is 1,024 tokens or more past what was cached.
+
+A prompt continues from whichever of these reaches deepest into it (`from=` in the `P` line):
+1. `live`: **the live context,** if the prompt extends it. This happens when the client sends back exactly what the model generated, reasoning included.
+2. `point`: **a restore point of the live context.** The usual case: the client re-renders the reply differently, for example without the reasoning; the agent harnesses here do that.
+3. `slot`: **a restore point of a parked conversation,** or a cartridge.
+4. `cold`: nothing, a full prefill.
+
+**Parking.** A request that would lose a point of the live conversation parks it first: its full-attention K/V (32 KiB per token) and its points (about 160 MiB each) are copied to memory, up to `-cache-gb` (default 4; 0 turns all of this off). The least recently used go first. So two or three conversations that take turns each resume in a fraction of a second.
+
+**Cartridges.** With `-cache-dir`, the point before the first user message is written to disk after the reply (1,024 tokens or more), so a restart doesn't prefill the system prompt again. A cartridge is used only by the same engine binary, model file, GPU, OS build, K/V format and `INK_*` settings, only for exactly the same tokens, and only if its checksum holds. It contains the prompt: the folder must be private (0700). `-cache-disk-gb` limits the folder.
+
+Every reuse gives the logits of a whole-prompt prefill, bit for bit (`engine/prefix_test.py`), except that a context extended by generated tokens holds those tokens' state from decode steps, as before.
 
 Why two tokens: after the snapshot, the last two prompt tokens are prefilled together. Prefill results don't depend on where a prompt is split, so a cached request gives bit-identical logits to a whole-prompt prefill (`proto_test.py` checks the hashes).
 

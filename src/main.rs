@@ -2,6 +2,7 @@ mod engine;
 mod gguf;
 mod metal;
 mod sampler;
+mod prefix;
 mod serve;
 mod session;
 mod tokenizer;

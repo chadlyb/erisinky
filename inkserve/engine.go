@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -54,13 +55,14 @@ type GenResult struct {
 var ErrStop = errors.New("stop requested")
 
 // StartEngine runs the engine binary and waits until the model is loaded. A non-empty drafter (the DSpark GGUF) turns
-// on speculative decoding (DSPARK.md).
-func StartEngine(bin, model, drafter string, ctx int, stderr io.Writer) (*Engine, error) {
+// on speculative decoding (DSPARK.md). env adds settings (KEY=value) to the engine's environment.
+func StartEngine(bin, model, drafter string, ctx int, env []string, stderr io.Writer) (*Engine, error) {
 	args := []string{"serve", "-m", model, "-c", strconv.Itoa(ctx)}
 	if drafter != "" {
 		args = append(args, "--ref", drafter)
 	}
 	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stderr = stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
