@@ -134,7 +134,7 @@ inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgrou
         if (*flag) atomic_store_explicit(ctr, 0u, memory_order_relaxed);
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     return *flag != 0;
 }
 
@@ -1003,14 +1003,23 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
 
 // ---------------------------------------------------------------------------------------------
 // argmax over logits (two stages). stage 1: grid G TGs x 1024 threads -> partial (val, idx). stage 2: 1 TG.
-struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index; uint pad0, pad1, pad2; };
+struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index, bad_slot; uint pad0, pad1; };
+// Invalid values (NaN, +inf) win the argmax as +inf; k_argmax2 then sets toks[bad_slot] (sticky) and writes token 0, which a
+// step already committed can still embed. -inf is legitimate: banned tokens and empty residuals. Tested on the bits, since
+// fast math may assume there are no NaNs.
+inline bool bad_value(uint u) { return (u & 0x7fffffffu) > 0x7f800000u || u == 0x7f800000u; }
+inline bool nonfinite(uint u) { return (u & 0x7f800000u) == 0x7f800000u; }
 
 kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32]; threadgroup int bi[32];
     float best = -INFINITY; int idx = 0;
-    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best) { best = v; idx = i; } }
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) {
+        const uint u = ((device const uint *) A)[a.logits_off + i];
+        const float v = bad_value(u) ? INFINITY : as_type<float>(u);
+        if (v > best) { best = v; idx = i; }
+    }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) { bv[sg] = m; bi[sg] = c; }
@@ -1032,19 +1041,25 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
-    if (lane == 0) toks[a.out_index] = c;
+    if (lane == 0) {
+        const bool bad = as_type<uint>(m) == 0x7f800000u;
+        if (bad) toks[a.bad_slot] = 1;
+        toks[a.out_index] = bad ? 0 : c;
+    }
 }
 
 // ---- sampling on the GPU (inkserve's serve loop). Gumbel-max: argmax(softcap(l) / T + G), G = -log(-log(u)), draws from
 // softmax(softcap(l) / T) exactly; u comes from a hash of (seed, position, token). Then k_argmax1/2 pick the token, and
 // k_sampstate applies the thinking budget as serve.rs's CPU loop does. State: toks[state + 0..3] = thinking, thinking
 // tokens so far, budget hit (3 spare slots past the context).
-struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, think, end, budget, state; float temp, softcap; uint pad; };
+struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, think, end, budget, state; float temp, softcap; uint bad_slot; };
 inline uint mix32(uint h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16; return h; }
 kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
                      uint i [[thread_position_in_grid]]) {
     if (i >= a.n) return;
-    float x = A[a.logits_off + i];
+    const uint raw = ((device const uint *) A)[a.logits_off + i];
+    if (nonfinite(raw)) { A[a.logits_off + i] = INFINITY; return; }     // checked before the softcap can hide it
+    float x = as_type<float>(raw);
     if (a.softcap > 0.0f) x = a.softcap * precise::tanh(x / a.softcap);
     if (a.temp > 0.0f) {
         const uint h = mix32(mix32(mix32(mix32(i ^ 0x9e3779b9u) ^ a.pos) ^ a.seed_lo) ^ a.seed_hi);

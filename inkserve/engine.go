@@ -47,7 +47,7 @@ type GenResult struct {
 	GenTokens    int
 	ThinkTokens  int
 	Gen          time.Duration
-	Reason       string // stop | length | cancel | context
+	Reason       string // stop | length | cancel | context (error is returned as an error)
 }
 
 // ErrStop, returned by a token callback, ends the generation early (for example at a stop string).
@@ -198,6 +198,9 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			}
 			if res.Reason == "cancel" && ctx.Err() != nil {
 				return res, ctx.Err()
+			}
+			if res.Reason == "error" {
+				return res, errors.New("engine: the model produced invalid logits")
 			}
 			return res, nil
 		case "F":

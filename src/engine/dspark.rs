@@ -107,12 +107,12 @@ impl Engine {
         let rows = self.output.rows as usize;
         let e = Enc::new(cb);
         self.bind(&e);
-        let a = SpecArgs { s: samp, p_off: self.ar.vlog, q_off: s.qlog, res_off: s.res, lse_off: s.lse, depth: depth as u32, q0: q as u32,
+        let a = SpecArgs { s: SampArgs { bad_slot: self.bad_slot(), ..samp }, p_off: self.ar.vlog, q_off: s.qlog, res_off: s.res, lse_off: s.lse, depth: depth as u32, q0: q as u32,
                            slot0: (self.max_ctx + 3) as u32, rows: rows as u32 };
         self.go(&e, C_ARGMAX, "k_slse", &a, (depth + 1, 2, 1), 1024);
         self.go(&e, C_ARGMAX, "k_sresid", &a, (self.n_vocab.div_ceil(256), depth, 1), 256);
         for i in 0..depth {
-            let am = ArgmaxArgs { logits_off: s.res + (i * rows) as u32, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + i) as u32, pad: [0; 3] };
+            let am = ArgmaxArgs { logits_off: s.res + (i * rows) as u32, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + i) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
             self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
             self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }
@@ -120,7 +120,7 @@ impl Engine {
         // the bonus position: a plain draw from p
         let lo = self.ar.vlog + (depth * rows) as u32;
         self.go(&e, C_ARGMAX, "k_gumbel", &SampArgs { logits_off: lo, pos: (q + depth) as u32, ..samp }, (self.n_vocab.div_ceil(256), 1, 1), 256);
-        let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + depth) as u32, pad: [0; 3] };
+        let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + depth) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
         self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
         self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         e.end();
@@ -230,7 +230,7 @@ impl Engine {
                 let g = SampArgs { logits_off: logit, pos: (n + st) as u32, ..sa };
                 self.go(&e, C_ARGMAX, "k_gumbel", &g, (self.n_vocab.div_ceil(256), 1, 1), 256);
             }
-            let am = ArgmaxArgs { logits_off: logit, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (n + st + 1) as u32, pad: [0; 3] };
+            let am = ArgmaxArgs { logits_off: logit, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (n + st + 1) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
             self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
             self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }

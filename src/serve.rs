@@ -9,7 +9,8 @@
 //!   `R ctx=N vocab=N eos=ID` once, when the model is loaded
 //!   `P prompt=N cached=N us=N` after the prefill (cached: prompt tokens reused from the previous request)
 //!   `T ID s|n HEX` per generated token (s: control token; HEX: the token's bytes)
-//!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context
+//!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context | error
+//!     (error: the model produced NaN or infinite logits; the reply is cut and the engine drops its cached context)
 //!   `F MESSAGE` for a malformed request
 //!
 //! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off).
@@ -160,6 +161,7 @@ fn gen_chained(eng: &Engine, sess: &mut Session, live: &mut Vec<u32>, r: &Req, t
         ready.waitUntilCompleted();
         let tok = eng.token_at(q);
         let step = consuming.take().expect("the step for an allowed token is committed");
+        if eng.bad_logits() { ready = step; break "error"; }
         sess.n_past = q + 1;
         live.push(tok);
         if tok == tk.eos { ready = step; break "stop"; }
@@ -232,7 +234,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_hi: usize, sess: 
         if *gen >= r.max || pos + 3 >= eng.max_ctx { return Some("length"); }
         None
     };
-    let mut reason = emit(eng.token_at(q), q, gen, think_n, &mut thinking);
+    let mut reason = if eng.bad_logits() { Some("error") } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
     let mut pending = 0usize;                    // positions fed since the drafter last saw the taps
     let mut inflight: Option<crate::metal::CmdBuf> = None;     // a plain step that already fed the anchor
     // the fall-back's measurements: plain step ms, and averages of tokens and ms per cycle
@@ -264,7 +266,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_hi: usize, sess: 
                 });
                 cur.waitUntilCompleted();
                 q += 1;
-                reason = emit(eng.token_at(q), q, gen, think_n, &mut thinking);
+                reason = if eng.bad_logits() { Some("error") } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
                 if reason.is_none() && cancelled(input) { reason = Some("cancel"); }
                 match next {
                     Some(nx) if reason.is_some() => { inflight = Some(nx); break; }
@@ -297,6 +299,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_hi: usize, sess: 
         cb.commit();
         cb.waitUntilCompleted();
         t_gpu += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        if eng.bad_logits() { reason = Some("error"); break; }
         let tgt: Vec<u32> = (0..=depth).map(|i| eng.verify_token(i)).collect();
         let mut acc = 0;
         while acc < depth && eng.token_at(q + 1 + acc) == tgt[acc] { acc += 1; }
@@ -407,6 +410,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             0
         };
         let n = toks.len();
+        eng.clear_bad_logits();
         eng.tap_from.set(n.saturating_sub(1024));
         if std::env::var("INKSERVE_DEBUG").as_deref() == Ok("nosplit") {
             // test hook: the whole uncached prompt as one prefill, no snapshot (the reference for proto_test.py)
@@ -443,6 +447,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             gen_chained(&eng, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
         } else { loop {
             if gen >= r.max || sess.n_past + 2 >= eng.max_ctx { break "length"; }
+            if eng.logits().iter().any(|x| !x.is_finite()) { break "error"; }
             let tok = if thinking && r.budget > 0 && think_n >= r.budget {
                 budget_hit = true;
                 end
@@ -464,6 +469,14 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             if cancelled(&mut input) { break "cancel"; }
         } };
         tap_hi = tap_hi.max(sess.n_past.saturating_sub(1));
+        if reason == "error" {
+            // the K/V cache, the conv state and the snapshot may hold the NaNs: the next request starts from nothing
+            eng.scrub();
+            sess = Session::new(&eng, &tk);
+            live.clear();
+            snap = None;
+            tap_hi = 0;
+        }
         if prof && gen > 0 {
             eprintln!("[serve prof] ctx={} gen={gen} pick={:.3}ms feed={:.3}ms per token, total {:.3}ms", sess.n_past, t_pick * 1e3 / gen as f64,
                       t_feed * 1e3 / gen as f64, t1.elapsed().as_secs_f64() * 1e3 / gen as f64);
