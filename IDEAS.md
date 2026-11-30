@@ -36,7 +36,18 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 ## Serving
 
-- **Batched decode of 2–8 conversations.** *Ours*, against inky's server at ~17K: we finish first up to 8 agents with 250-token replies and are even at 4 with 1,000-token ones; inky wins from 8 with long replies (1.3× at 8, 1.6× at 16). Porting its lanes isn't attractive (src is ~98,000 lines larger, other attention arithmetic). The verify pass's small-batch kernels are our start. Until then: run inky beside this for swarms of 8 or more with long replies. *Estimate, not measured:* from verify-pass times (17.4 and 23.9 ms for 2 and 4 tokens, 11.1 for one) plus each lane's attention, about 100 and 140 tok/s in total at 19K, against 82. Optimistic: those tokens share more experts than unrelated conversations would. Measure the pass with unrelated tokens first. Lanes (`Engine::swap_kv`) give it the separate contexts; the kernels would need a position, rings, K/V and convolution state per row. Replies would no longer be bit-identical to running alone.
+- **Batched decode of 2–8 conversations.** *Ours*, against inky's server at ~17K: we finish first up to 8 agents with 250-token replies and are even at 4 with 1,000-token ones; inky wins from 8 with long replies (1.3× at 8, 1.6× at 16). Porting its lanes isn't attractive (src is ~98,000 lines larger, other attention arithmetic). The verify pass's small-batch kernels are our start. Until then: run inky beside this for swarms of 8 or more with long replies. Lanes (`Engine::swap_kv`) give it the separate contexts; the kernels would need a position, rings, K/V and convolution state per row. Replies would no longer be bit-identical to running alone. The ceiling, *ours* (2026-11-30, timing only, GPU time, no sampling or host time): the verify pass, with each row given the experts recorded from a different conversation (16 texts: 8 coding prompts, 8 other) and its own K/V buffers, attended with the decode kernel. Total speed against plain decode steps, all 16 texts:
+
+  | Context | one step | 2 rows | 3 | 4 | 6 | 8 |
+  |---|---|---|---|---|---|---|
+  | 2K | 11.0 ms | 1.29× | 1.52× | 1.65× | 1.69× | 1.75× |
+  | 19K | 12.1 ms | 1.25× (104 tok/s) | 1.45× | 1.56× (129) | 1.60× | 1.65× (137) |
+  | 45K | 13.6 ms | 1.22× | 1.37× | 1.46× | 1.49× | 1.54× |
+
+  - Coding prompts only: 0–0.07× more. Unrelated rows read 14.8 / 26 / 44 distinct experts per layer for 2 / 4 / 8 rows; consecutive tokens of one text 12.5 / 19 / 29.
+  - Attention costs each row as much as it costs a plain step, so the gain shrinks as contexts grow.
+  - Reserve: `k_moe_routeT` groups its rows one by one and takes most of ~1 ms per pass at 4 rows, ~3 at 8 (top-k included). Removing most of that and reading experts at a plain step's rate would give roughly 1.7× at 4 rows and 19K (*estimate*).
+  - If decoding is half of an agent's GPU time (as on the Go tasks, DSPARK.md), four agents that always decode together would finish at most ~18% sooner, two ~10%. Prefill isn't shared, and real agents overlap less. Worth it only if several really decode at once: check real traffic first.
 - **Finish equal work in order.** Lanes make agents with equal work finish each turn 8–12% later. Letting a request run longer once it has started (fewer, longer turns, or shortest first) would give some of that back.
 - **Better eviction than LRU.** Agents taking turns is LRU's worst case: 16 agents at 8 GB reuse 32% of their prompts, at 16 GB 73% (*ours*). Evict by what is cheapest to rebuild, or keep shared openings longest.
 - **Smaller parked state.** K/V in 8 bits while parked would halve it, but is not exact.
