@@ -53,6 +53,11 @@ func f16(h uint16) float32 {
 	var v float64
 	if e == 0 {
 		v = m / 1024 * math.Ldexp(1, -14)
+	} else if e == 31 {
+		v = math.Inf(1)
+		if m != 0 {
+			v = math.NaN()
+		}
 	} else {
 		v = (1 + m/1024) * math.Ldexp(1, e-15)
 	}
@@ -76,27 +81,60 @@ func nvfp4Elem(row []byte, i int) byte {
 
 // packNV4 converts one official NVFP4 row (codes and scales) into NV4 blocks: per 32 weights, 2 scale bytes,
 // then 16 bytes whose low nibble j is weight j and high nibble is weight j+16 (Q4_0's order).
-func packNV4(dst, codes, scales []byte, k int) {
+func packNV4(dst, codes, scales []byte, k int) error {
+	if k < 0 || k%32 != 0 {
+		return fmt.Errorf("NVFP4 row length %d is not a non-negative multiple of 32", k)
+	}
+	if len(dst) < (k/32)*18 || len(codes) < k/2 || len(scales) < k/16 {
+		return fmt.Errorf("NVFP4 buffer too short for k=%d", k)
+	}
 	for b := 0; b < k/32; b++ {
+		s0, s1 := scales[2*b], scales[2*b+1]
+		if s0&0x7F == 0x7F {
+			return fmt.Errorf("NVFP4 scale %#02x is E4M3 NaN at block %d", s0, b)
+		}
+		if s1&0x7F == 0x7F {
+			return fmt.Errorf("NVFP4 scale %#02x is E4M3 NaN at block %d", s1, b)
+		}
 		o := dst[b*18 : b*18+18]
-		o[0], o[1] = scales[2*b], scales[2*b+1]
+		o[0], o[1] = s0, s1
 		for j := 0; j < 16; j++ {
 			o[2+j] = nvfp4Elem(codes, 32*b+j) | nvfp4Elem(codes, 32*b+16+j)<<4
 		}
 	}
+	return nil
 }
 
 // packMX8 converts one official MXFP8 row (K E4M3 bytes, K/32 E8M0 scales) into MX8 blocks: an fp16 scale
 // (the exact power of two) followed by the 32 E4M3 bytes unchanged.
 func packMX8(dst, vals, scales []byte, k int) error {
+	if k < 0 || k%32 != 0 {
+		return fmt.Errorf("MXFP8 row length %d is not a non-negative multiple of 32", k)
+	}
+	if len(dst) < (k/32)*34 || len(vals) < k || len(scales) < k/32 {
+		return fmt.Errorf("MXFP8 buffer too short for k=%d", k)
+	}
 	for b := 0; b < k/32; b++ {
+		if scales[b] == 0xFF {
+			return fmt.Errorf("MXFP8 scale 0xff is E8M0 NaN at block %d", b)
+		}
 		e := int(scales[b]) - 127
 		if e < -24 || e > 15 {
 			return fmt.Errorf("MXFP8 scale 2^%d does not fit fp16", e)
 		}
+		blockVals := vals[32*b : 32*b+32]
+		for _, v := range blockVals {
+			if v&0x7F == 0x7F {
+				return fmt.Errorf("MXFP8 input value %#02x is E4M3 NaN at block %d", v, b)
+			}
+		}
+		h := f16bits(float32(math.Ldexp(1, e)))
+		if h&0x7C00 == 0x7C00 {
+			return fmt.Errorf("MXFP8 encoded fp16 scale %#04x is non-finite", h)
+		}
 		o := dst[b*34 : b*34+34]
-		binary.LittleEndian.PutUint16(o, f16bits(float32(math.Ldexp(1, e))))
-		copy(o[2:], vals[32*b:32*b+32])
+		binary.LittleEndian.PutUint16(o, h)
+		copy(o[2:], blockVals)
 	}
 	return nil
 }
@@ -104,6 +142,9 @@ func packMX8(dst, vals, scales []byte, k int) error {
 // dequantRow expands one row of a GGUF tensor (types this tool writes or verifies against) to float32.
 // gscale multiplies NV4 rows; pass 1 for other types.
 func dequantRow(typ uint32, row []byte, k int, gscale float32) ([]float32, error) {
+	if math.IsNaN(float64(gscale)) || math.IsInf(float64(gscale), 0) {
+		return nil, fmt.Errorf("non-finite gscale %v", gscale)
+	}
 	out := make([]float32, k)
 	switch typ {
 	case tQ8_0:
@@ -138,7 +179,10 @@ func dequantRow(typ uint32, row []byte, k int, gscale float32) ([]float32, error
 }
 
 // relErr returns ||a-b|| / ||b|| and the best least-squares scale s minimizing ||s*a - b||.
-func relErr(a, b []float32) (rel, scale float64) {
+func relErr(a, b []float32) (rel, scale float64, err error) {
+	if len(a) != len(b) {
+		return 0, 0, fmt.Errorf("row widths differ: %d and %d", len(a), len(b))
+	}
 	var ab, aa, bb, dd float64
 	for i := range a {
 		x, y := float64(a[i]), float64(b[i])
@@ -147,11 +191,19 @@ func relErr(a, b []float32) (rel, scale float64) {
 		bb += y * y
 		dd += (x - y) * (x - y)
 	}
+	// A finite float32 row cannot overflow these float64 sums. Any nonfinite
+	// component produces an infinite or NaN squared difference, including Inf - Inf.
+	if math.IsNaN(dd) || math.IsInf(dd, 0) {
+		return 0, 0, fmt.Errorf("row contains a nonfinite weight")
+	}
 	if bb == 0 {
-		return math.Inf(1), 0
+		if dd == 0 {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("nonzero row differs from all-zero reference")
 	}
 	if aa > 0 {
 		scale = ab / aa
 	}
-	return math.Sqrt(dd / bb), scale
+	return math.Sqrt(dd / bb), scale, nil
 }
