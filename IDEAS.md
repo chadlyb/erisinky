@@ -58,7 +58,6 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 - **Loop escape** (inkspren): detects repetition in 64 expert channels and briefly silences 16 attention heads. 6 of 9 selected hard problems against 4 without, at the same 16K limit; no measurable speed cost. A small set, picked for being hard. Worth a look if agents get stuck in loops.
 - **LoopCD** (paper; in inky `--loopcd`, off by default; on by default in inkspren as LoopCD-Hidden). loopcd-ots found no significant change even on Ouro, a model trained to loop (−0.3 and +0.5 points). No accuracy result on Inkling found. Costs ~15% decode in inky-lambda (119.6 to 101.8 tok/s). Needs an accuracy test first.
-- **`reasoning_effort: none` turning thinking off in the server.** Today it doesn't: the model thinks at level 0, as its card says, and the prompt is exactly the template's. *Ours* (2026-11-30): every one of 21 short replies thought, on Q4_K_M and `o6`, with `0` and `0.0` (126 and 136 tokens on average with `0`, 103 and 110 at `low`). `thinking_budget: 1` at `low` gives 1 token and 15 of 15 right on both (the sample is tiny), 12 and 13 of 15 at `none`; starting the reply in `<|content_text|>` gave 13 and 13 of 15. Tool calls with a budget of 1 worked in 24 of 24. Left: whether `none` should set that budget, so clients that only know effort get it. It would leave the template, and answers without thinking are weaker on hard questions.
 - **Check long context against llama.cpp:** logits beyond ~16K, see TODO.
 
 ## Safety and tests
@@ -85,6 +84,7 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 | Parallel GPU queues (inkspren) | 5–14% slower |
 | Lanes for 2–3 conversations (inky) | By its own table two lanes total less than one (66 against 73 tok/s) |
 | Erisinky's one-token fix `9378e01` | Covers less than pull request 2, which is merged here |
+| `reasoning_effort: none` turning thinking off in the server | The prompt is exactly the template's, and the model thinks at level 0, as its card says. *Ours* (2026-11-30): 21 of 21 short replies thought on Q4_K_M and on `o6`, 126 and 136 tokens on average (103 and 110 at `low`). Clients that want none send `thinking_budget: 1`: at `low`, 15 of 15 right on both (a tiny sample), at `none` 12 and 13; tool calls valid in 24 of 24. Reconsider for clients that can set only effort |
 
 ## Done
 
