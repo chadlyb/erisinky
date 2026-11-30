@@ -122,7 +122,7 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 	}
 	defer func() { <-e.lock }()
 
-	req := fmt.Sprintf("G max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d len=%d\n",
+	req := fmt.Sprintf("G max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d mark=1 len=%d\n",
 		p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, p.Seed, p.Budget, len(prompt))
 	if _, err := io.WriteString(e.in, req+prompt); err != nil {
 		return GenResult{}, e.deadErr()

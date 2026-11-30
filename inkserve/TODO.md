@@ -18,4 +18,3 @@ Server work. Engine work (kernels, weights, DSpark) is in the repository's [TODO
 
 - Requests with top-k or top-p sample on the CPU, one step at a time: ~1 ms per token slower.
 - The model can write control tokens the parser doesn't know (other `<|content_…|>` types). Their text is dropped.
-- User text containing literal control tokens (`<|end_message|>`) becomes those tokens, as in llama.cpp's default.

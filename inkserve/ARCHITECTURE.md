@@ -14,12 +14,12 @@ It's line-based, with one request at a time:
 
 | Direction | Line | Meaning |
 |---|---|---|
-| → engine | `G max= temp= top_p= top_k= seed= budget= len=N` + N bytes | generate from this prompt text (control tokens written literally) |
+| → engine | `G max= temp= top_p= top_k= seed= budget= mark= len=N` + N bytes | generate from this prompt text. With `mark=1` (inkserve) only control tokens right after a 0xFF byte count, and text that spells one stays text; without it every literal control token counts |
 | → engine | `X` | stop the running generation |
 | ← engine | `R ctx= vocab= eos=` | loaded (once) |
 | ← engine | `P prompt= cached= us= h=` | prefill done; `h` hashes the last logits, for tests |
 | ← engine | `T ID s\|n HEX` | one token: control (`s`) or text (`n`), its bytes in hex |
-| ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel` or `context` |
+| ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel`, `context` or `error` (invalid logits) |
 | ← engine | `F MESSAGE` | malformed request |
 
 The engine tokenizes, so inkserve never needs the vocabulary. Hex keeps token bytes (which may split a UTF-8 character) safe in a line protocol.

@@ -4,6 +4,7 @@
 //!
 //! front end -> engine
 //!   `G key=val ... len=N` then N bytes of prompt text, with control tokens written literally (`<|message_user|>`)
+//!     With `mark=1` only control tokens right after a 0xFF byte count; the rest is plain text whatever it spells
 //!   `X` while a generation runs: stop it
 //! engine -> front end
 //!   `R ctx=N vocab=N eos=ID` once, when the model is loaded
@@ -13,7 +14,7 @@
 //!     (error: the model produced NaN or infinite logits; the reply is cut and the engine drops its cached context)
 //!   `F MESSAGE` for a malformed request
 //!
-//! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off).
+//! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
 //!
 //! Prefix cache. The full-attention K/V only grows, so any prefix of it stays valid. The sliding-window rings and the
 //! convolution state are overwritten as the context advances, so going back needs a snapshot of them. The engine keeps
@@ -43,10 +44,10 @@ use std::time::Instant;
 
 struct Snap { n: usize, data: (Vec<u8>, Vec<u8>) }
 
-struct Req { max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize }
+struct Req { max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize, mark: bool }
 
 fn parse_req(line: &str) -> Result<Req, String> {
-    let mut r = Req { max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, seed: 0, budget: 0, len: usize::MAX };
+    let mut r = Req { max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
     for kv in line.split_whitespace().skip(1) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad field {kv}"))?;
         let bad = || format!("bad value {kv}");
@@ -57,6 +58,7 @@ fn parse_req(line: &str) -> Result<Req, String> {
             "top_k" => r.top_k = v.parse().map_err(|_| bad())?,
             "seed" => r.seed = v.parse().map_err(|_| bad())?,
             "budget" => r.budget = v.parse().map_err(|_| bad())?,
+            "mark" => r.mark = v == "1",
             "len" => r.len = v.parse().map_err(|_| bad())?,
             _ => return Err(format!("unknown field {k}")),
         }
@@ -386,7 +388,9 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         let r = match parse_req(line) { Ok(r) => r, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } };
         let mut body = vec![0u8; r.len];
         if input.read_exact(&mut body).is_err() { return; }
-        let toks = tk.encode(&String::from_utf8_lossy(&body), true);
+        let toks = if r.mark {
+            match tk.encode_marked(&body) { Ok(t) => t, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } }
+        } else { tk.encode(&String::from_utf8_lossy(&body), true) };
         if toks.is_empty() || toks.len() + 2 >= eng.max_ctx {
             writeln!(out, "P prompt={} cached=0 us=0\nE context gen=0 think=0 us=0", toks.len()).unwrap();
             out.flush().unwrap();

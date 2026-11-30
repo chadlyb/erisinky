@@ -58,7 +58,14 @@ const (
 	tokEndSampling = "<|content_model_end_sampling|>"
 )
 
-var roleToken = map[string]string{"user": tokUser, "assistant": tokModel, "system": tokSystem, "tool": tokTool}
+// mark precedes every control token Render writes, and the engine takes only marked ones as control tokens. Text that merely
+// spells one (a source file with "<|end_message|>" in it) stays text. The byte 0xFF never occurs in UTF-8, and decoding JSON
+// replaces invalid bytes, so no client can write it; lit guards against other callers.
+const mark = "\xff"
+
+func lit(s string) string { return strings.ReplaceAll(s, mark, "\uFFFD") }
+
+var roleToken = map[string]string{"user": mark + tokUser, "assistant": mark + tokModel, "system": mark + tokSystem, "tool": mark + tokTool}
 
 // effortLevels maps reasoning_effort names to the numbers the template writes.
 var effortLevels = map[string]float64{"none": 0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
@@ -96,7 +103,7 @@ func formatEffort(f float64) string {
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-// Render builds the prompt for messages, tools and a thinking effort. It returns a client error for input the
+// Render builds the prompt for messages, tools and a thinking effort, with its control tokens marked (see mark). It returns a client error for input the
 // template rejects.
 func Render(msgs []Message, tools []Tool, effort float64) (string, error) {
 	var b strings.Builder
@@ -105,11 +112,11 @@ func Render(msgs []Message, tools []Tool, effort float64) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		b.WriteString(tokSystem + "tool_declare" + tokXML + specs + tokEnd)
+		b.WriteString(mark + tokSystem + "tool_declare" + mark + tokXML + lit(specs) + mark + tokEnd)
 	}
 	effortDone := false
 	emitEffort := func() {
-		b.WriteString(tokSystem + tokText + "Thinking effort level: " + formatEffort(effort) + tokEnd)
+		b.WriteString(mark + tokSystem + mark + tokText + "Thinking effort level: " + formatEffort(effort) + mark + tokEnd)
 		effortDone = true
 	}
 	for i, m := range msgs {
@@ -123,14 +130,14 @@ func Render(msgs []Message, tools []Tool, effort float64) (string, error) {
 		header := rt
 		switch {
 		case m.Role == "tool" && m.Name != "":
-			header += m.Name
+			header += lit(m.Name)
 		case m.Role == "tool" && m.ToolCallID != "":
-			header += toolNameFor(msgs, m.ToolCallID)
+			header += lit(toolNameFor(msgs, m.ToolCallID))
 		case m.Role == "assistant" && m.Name != "":
-			header += m.Name
+			header += lit(m.Name)
 		}
 		if m.Role == "assistant" && m.ReasoningContent != "" {
-			b.WriteString(header + tokThinking + m.ReasoningContent + tokEnd)
+			b.WriteString(header + mark + tokThinking + lit(m.ReasoningContent) + mark + tokEnd)
 		}
 		if err := renderContent(&b, m, header); err != nil {
 			return "", fmt.Errorf("message %d: %w", i, err)
@@ -144,9 +151,9 @@ func Render(msgs []Message, tools []Tool, effort float64) (string, error) {
 				if err != nil {
 					return "", fmt.Errorf("message %d: tool call %s: %w", i, tc.Function.Name, err)
 				}
-				b.WriteString(tokModel + tc.Function.Name + tokInvokeJSON + `{"name":` + jsonString(tc.Function.Name) + `,"args":` + args + "}" + tokEnd)
+				b.WriteString(mark + tokModel + lit(tc.Function.Name) + mark + tokInvokeJSON + lit(`{"name":`+jsonString(tc.Function.Name)+`,"args":`+args+"}") + mark + tokEnd)
 			}
-			b.WriteString(tokEndSampling)
+			b.WriteString(mark + tokEndSampling)
 		}
 	}
 	if !effortDone {
@@ -187,7 +194,7 @@ func renderContent(b *strings.Builder, m Message, header string) error {
 			return fmt.Errorf("content: %w", err)
 		}
 		if s != "" || !(m.Role == "assistant" && (len(m.ToolCalls) > 0 || m.ReasoningContent != "")) {
-			b.WriteString(header + tokText + s + tokEnd)
+			b.WriteString(header + mark + tokText + lit(s) + mark + tokEnd)
 		}
 		return nil
 	}
@@ -199,7 +206,7 @@ func renderContent(b *strings.Builder, m Message, header string) error {
 		if len(raw) > 0 && raw[0] == '"' {
 			var s string
 			_ = json.Unmarshal(raw, &s)
-			b.WriteString(header + tokText + s + tokEnd)
+			b.WriteString(header + mark + tokText + lit(s) + mark + tokEnd)
 			continue
 		}
 		var p contentPart
@@ -212,7 +219,7 @@ func renderContent(b *strings.Builder, m Message, header string) error {
 			if p.Text != nil {
 				t = *p.Text
 			}
-			b.WriteString(header + tokText + t + tokEnd)
+			b.WriteString(header + mark + tokText + lit(t) + mark + tokEnd)
 		case "image", "input_image", "image_url":
 			return errors.New("image input is not supported by this server")
 		case "audio", "input_audio", "audio_url":
