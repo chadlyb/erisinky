@@ -13,7 +13,7 @@ Upstream is a fast single-stream engine and command-line program for the Q4_K_M 
 1. **closer to the released model:** it reads the release's own expert weights;
 2. **a server for coding agents:** a long-lived engine, an OpenAI-style front end, a prefix cache for several conversations;
 3. **safer to leave running:** invalid results and failed GPU commands end a reply instead of corrupting it;
-4. **faster to decode** on an M5 Max, at some cost in prefill for Q4_K_M.
+4. **faster to decode** on an M5 Max.
 
 ## What changed, and why
 
@@ -31,6 +31,7 @@ Upstream is a fast single-stream engine and command-line program for the Q4_K_M 
 |---|---|
 | 24 attention splits in decode on an M5 Max instead of 8 (`default_splits`) | 8 leaves most of its GPU idle at long context. Other GPUs keep 8; `INK_SPLITS` overrides |
 | Sampling on the GPU (`k_gumbel`, `k_sampstate`) | Upstream's chained decoding is greedy only. An exact Gumbel-max draw keeps sampled decoding at the chained speed |
+| Prefill MoE kernel compiled per weight format and role (`MOE_SG_T`, `Engine::moe_sg`) | One kernel with every format's branches cost 6–8% of a prefill |
 | Balanced matvec layouts for the 8-bit formats | The 8-bit file first decoded 8–12% slower than Q4_K_M; now 6–8% |
 | Small-batch verify pass (`encode_verify`, `k_mvT`, `k_attn_hs`, `k_moe_*T`, `k_mix_bw`) and DSpark speculative decoding (`engine/dspark.rs`, `gen_dspark`) | Opt-in. Exact in distribution. 1.06–1.07× on coding-agent text in the latest test |
 
@@ -38,11 +39,11 @@ Measured on an M5 Max, Q4_K_M, greedy, two alternating runs, upstream `d1d5263` 
 
 | Context | Decode, upstream → here | Prefill, upstream → here |
 |---|---|---|
-| 5K | 93 → 96 tok/s | 4,400 → 4,065 tok/s |
-| 19K | 80 → 89 | 4,260 → 3,975 |
-| 54K | 59 → 75 | 3,480 → 3,285 |
+| 5K | 93 → 96 tok/s | 4,400 → 4,431 tok/s |
+| 19K | 80 → 89 | 4,258 → 4,284 |
+| 54K | 59 → 75 | 3,470 → 3,491 |
 
-**The prefill loss (6–8%) is real and unintended.** It comes from the commit that added the native formats (`49408bf`): most likely the run-time format branches in the shared prefill kernels (not isolated further). It is on the list in [TODO.md](TODO.md).
+(Decode: 128 tokens; prefill: measured again 2026-11-30.) Until then prefill was 6–8% slower than upstream: the native formats had put every weight format's code into one MoE kernel. It is now compiled per format (`k_moe_sg`), and the NV4 unpack reads whole words; `native-q8rest-o6` prefills 3–4% faster for it, at 4,057 tok/s for 5K. The bits are unchanged.
 
 Upstream's results are kept: on the test prompts, Q4_K_M's prefill logits have the same bits, and 300 tokens of greedy text are the same with 24 splits and with 8. With 24 splits decode rounds differently, so on an M5 Max a seed can give other text than upstream.
 
@@ -76,7 +77,7 @@ Developer commands (`prof_verify`, `kcheck`, `tapcheck`, `dcheck`, `spectest`; `
 | Files | What |
 |---|---|
 | `src/serve.rs`, `src/prefix.rs`, `src/engine/dspark.rs` | new |
-| `src/engine.rs` (+515 −104), `src/prefill.metal` (+857 −3), `src/main.rs` (+297), `src/kernels.metal` (+227 −10) | the largest edits. Most of `prefill.metal`'s are new kernels for the verify pass and the drafter; most of `engine.rs`'s removed lines are the batched MoE moving into `moe_ffn` unchanged |
+| `src/engine.rs`, `src/prefill.metal`, `src/main.rs`, `src/kernels.metal` | the largest edits. Most of `prefill.metal`'s are new kernels for the verify pass and the drafter; most of `engine.rs`'s removed lines are the batched MoE moving into `moe_ffn` unchanged |
 | `src/metal.rs`, `src/tokenizer.rs`, `src/gguf.rs`, `src/session.rs` | small edits (2–21 lines added each) |
 | `inkserve/`, `tools/inkconvert/` | new programs |
 | `README.md` | 18 lines added at the top, before this file |

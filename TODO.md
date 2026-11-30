@@ -4,7 +4,6 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
 
 ## Next
 
-- **Win back prefill speed:** Q4_K_M prefills 6–8% slower than upstream (4,065 against 4,400 tok/s at 5K) since the native formats came in (`49408bf`). Try one pipeline per weight format (templates or function constants) instead of run-time branches in `deq16_q4k` and the MoE GEMMs; the native file may gain too.
 - **Optional: `attn-q6-out-q6`:** +6.4% decode, with drift at omlx oQ4e's level. Worth it if that speed matters more than the drift (NATIVE.md).
 - **Attention at long context.** At 30K, attention takes ~5 ms of a 15 ms step. It reads the K/V cache well below the weights' rate (inky's notes, on other hardware: ~210 vs ~565 GB/s). Options:
   - a faster split-K kernel. The split count is done for an M5 Max: 24 instead of 8, +27% at 54K
@@ -14,7 +13,6 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
   - the fixed ~4 µs per dispatch (about 0.8 ms per token across the four matvec classes): fuse or overlap dispatches
   - the NV4 down projection reaches only ~370 GB/s
   - try a 32-lanes-per-superblock `dot_q4k` (it has the same ragged tail at K = 2304). Lookup tables for FP4 lost elsewhere (IDEAS.md → Ruled out)
-  - check once on the GPU that subnormal halves (FP4 ±0.5, small E4M3 codes) aren't flushed to zero. Drift at the noise floor suggests they aren't.
 - **Drift past 3K tokens** for `native-q8rest-o6`. It needs a reference tool with a larger context; erisinky's README tests only to ~16K.
 
 ## Later

@@ -77,6 +77,7 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 | Vectorized Q6_K unpack in prefill (erisinky) | *Ours*: identical bits, no gain on `o6` or Q4_K_M. 8% slower for one kernel on M1 (inkling-server) |
 | Decode lookup tables and other FP4 unpacking (chrispatil) | A dozen variants, all flat or slower (up to −10%), M3 Max |
 | Tensor-core attention in decode (inky) | About a third of the normal rate at 32–64 lanes; they turned it off |
+| 32-bit loads of NV4 codes | *Ours*: 6% faster prefill, wrong bytes: a block is 18 bytes, so its codes are only 2-byte aligned. An "exact" check that used the same load agreed with it |
 | inky's prefill | *Ours* is 1.4× to 2.4× faster at 2K to 54K, same weights |
 | inky's float64 Q8_0 rounding in inkconvert | Could change the drafter's bytes |
 | Scaling the Gumbel noise instead of dividing the logits (inky) | Can change which tokens a seed gives, for no gain |
