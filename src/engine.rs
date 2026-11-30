@@ -1029,24 +1029,42 @@ impl Engine {
     fn full_blocks(&self) -> usize { self.slot_kind.iter().filter(|k| !k.0).count() * 2 * NKV }
     /// bytes of the full-attention K/V rows of `n` positions
     pub fn full_bytes(&self, n: usize) -> usize { self.full_blocks() * n * HD * self.kvb }
-    /// The full-attention K/V rows of positions 0..n, block after block. GPU idle, no disk tier.
-    pub fn save_full(&self, n: usize) -> Vec<u8> {
+    /// row blocks of the full-attention cache, and the bytes of one position's row in a block
+    pub fn full_shape(&self) -> (usize, usize) { (self.full_blocks(), HD * self.kvb) }
+    /// Read the first `n` rows of every full-attention block. GPU idle, no disk tier.
+    pub fn read_full<R>(&self, n: usize, f: impl FnOnce(&dyn Fn(usize) -> *const u8) -> R) -> R {
         let (cap, row) = (self.full_cap.get(), HD * self.kvb);
         assert!(n <= cap && self.tier.is_none());
         let kv = self.kv_full.borrow();
         let src = kv.contents().as_ptr() as *const u8;
-        let mut out = Vec::with_capacity(self.full_bytes(n));
-        for b in 0..self.full_blocks() { out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add(b * cap * row), n * row) }); }
-        out
+        f(&|b| { assert!(b < self.full_blocks()); unsafe { src.add(b * cap * row) } })
     }
-    /// Put back the first `n` of the `have` positions save_full(have) returned. GPU idle, no disk tier.
-    pub fn load_full(&self, data: &[u8], have: usize, n: usize) {
-        assert!(n <= have && data.len() == self.full_bytes(have) && self.tier.is_none());
+    /// Make room for `n` rows, then let `f` write them: f gets each (block, first row, bytes) writer. GPU idle, no disk tier.
+    pub fn write_full(&self, n: usize, f: impl FnOnce(&dyn Fn(usize, usize, &[u8]))) {
+        assert!(self.tier.is_none());
         self.reserve(n + 1, true);
         let (cap, row) = (self.full_cap.get(), HD * self.kvb);
         let kv = self.kv_full.borrow();
         let dst = kv.contents().as_ptr() as *mut u8;
-        for b in 0..self.full_blocks() { unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(b * have * row), dst.add(b * cap * row), n * row); } }
+        f(&|b, r, data| {
+            assert!(b < self.full_blocks() && r * row + data.len() <= cap * row);
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst.add((b * cap + r) * row), data.len()); }
+        });
+    }
+    /// The convolution state and the sliding-window rings, in place. GPU idle; not held across a step.
+    pub fn read_state<R>(&self, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
+        let kv = self.kv_swa.borrow();
+        let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) };
+        f(g(&self.cs), g(&kv))
+    }
+    /// Overwrite them, piece by piece: f gets a writer (rings?, offset, bytes). GPU idle.
+    pub fn write_state(&self, f: impl FnOnce(&dyn Fn(bool, usize, &[u8]))) {
+        let kv = self.kv_swa.borrow();
+        f(&|swa, off, data| {
+            let b: &Buf = if swa { &kv } else { &self.cs };
+            assert!(off + data.len() <= b.length());
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (b.contents().as_ptr() as *mut u8).add(off), data.len()); }
+        });
     }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary

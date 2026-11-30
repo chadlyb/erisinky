@@ -15,8 +15,73 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// (conv state, sliding-window rings) after some position
-pub type State = Arc<(Vec<u8>, Vec<u8>)>;
+/// A piece of saved state. Pieces that are the same bytes are stored once: states saved from the same conversation, and the
+/// K/V of conversations with the same opening, share most of theirs. Sharing compares the bytes, not only the tokens: tokens
+/// that were generated can have slightly different K/V from the same tokens prefilled.
+type Page = Arc<[u8]>;
+/// state pages (64 ring rows of a block with the fp16 cache)
+const PAGE: usize = 16 << 10;
+/// K/V rows per page
+const ROWS: usize = 256;
+
+fn page(data: &[u8], base: Option<&Page>) -> Page { match base { Some(b) if b[..] == *data => b.clone(), _ => data.into() } }
+
+/// the convolution state and the sliding-window rings after some position
+#[derive(Clone, Default)]
+pub struct State { cs: Vec<Page>, swa: Vec<Page> }
+
+impl State {
+    /// Copy the engine's state, sharing pages with `base` (GPU idle).
+    pub fn capture(eng: &Engine, base: Option<&State>) -> State {
+        eng.read_state(|cs, swa| State { cs: Self::split(cs, base.map(|b| &b.cs)), swa: Self::split(swa, base.map(|b| &b.swa)) })
+    }
+    fn split(data: &[u8], base: Option<&Vec<Page>>) -> Vec<Page> {
+        data.chunks(PAGE).enumerate().map(|(i, d)| page(d, base.and_then(|b| b.get(i)))).collect()
+    }
+    fn share(&mut self, base: &State) {
+        for (a, b) in self.cs.iter_mut().zip(&base.cs).chain(self.swa.iter_mut().zip(&base.swa)) {
+            if !Arc::ptr_eq(a, b) && a[..] == b[..] { *a = b.clone(); }
+        }
+    }
+    pub fn apply(&self, eng: &Engine) {
+        eng.write_state(|w| for (swa, ps) in [(false, &self.cs), (true, &self.swa)] { for (i, p) in ps.iter().enumerate() { w(swa, i * PAGE, p); } });
+    }
+    fn pages(&self) -> impl Iterator<Item = &Page> { self.cs.iter().chain(&self.swa) }
+}
+
+/// the full-attention K/V rows of the first `n` positions: each block's rows in pages of ROWS
+#[derive(Clone, Default)]
+pub struct Kv { n: usize, pages: Vec<Page> }
+
+impl Kv {
+    /// Copy the first `n` rows, sharing pages with `base` (GPU idle).
+    fn capture(eng: &Engine, n: usize, base: Option<&Kv>) -> Kv {
+        let (blocks, row) = eng.full_shape();
+        eng.read_full(n, |at| Kv::build(blocks, row, n, base, |b, r, len| unsafe { std::slice::from_raw_parts(at(b).add(r * row), len) }))
+    }
+    fn build<'a>(blocks: usize, row: usize, n: usize, base: Option<&Kv>, get: impl Fn(usize, usize, usize) -> &'a [u8]) -> Kv {
+        let per = n.div_ceil(ROWS);
+        let bper = base.map_or(0, |b| b.n.div_ceil(ROWS));
+        let mut pages = Vec::with_capacity(blocks * per);
+        for b in 0..blocks {
+            for p in 0..per {
+                let d = get(b, p * ROWS, (n - p * ROWS).min(ROWS) * row);
+                pages.push(page(d, base.filter(|_| p < bper).map(|k| &k.pages[b * bper + p])));
+            }
+        }
+        Kv { n, pages }
+    }
+    /// Put back the first `n` rows.
+    fn apply(&self, eng: &Engine, n: usize) {
+        assert!(n <= self.n);
+        let (blocks, row) = eng.full_shape();
+        let per = self.n.div_ceil(ROWS);
+        assert!(self.pages.len() == blocks * per);
+        eng.write_full(n, |w| for b in 0..blocks {
+            for p in 0..n.div_ceil(ROWS) { let d = &self.pages[b * per + p]; w(b, p * ROWS, &d[..d.len().min((n - p * ROWS) * row)]); }
+        });
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind { Head, Split, Last, End }
@@ -24,8 +89,6 @@ pub enum Kind { Head, Split, Last, End }
 /// the state after the first `n` tokens
 #[derive(Clone)]
 pub struct Point { pub n: usize, pub kind: Kind, pub state: State }
-
-impl Point { fn bytes(&self) -> usize { self.state.0.len() + self.state.1.len() } }
 
 /// Add a point, replacing the one of its kind: a conversation keeps at most one of each.
 pub fn add_point(points: &mut Vec<Point>, p: Point) {
@@ -41,18 +104,24 @@ pub fn best_point<'a>(points: &'a [Point], have: &[u32], toks: &[u32]) -> Option
 pub fn common(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
 /// a parked conversation: its tokens, their full-attention K/V rows, and the points it can be resumed from
-pub struct Slot { pub toks: Vec<u32>, pub kv: Arc<Vec<u8>>, pub points: Vec<Point>, used: u64 }
+pub struct Slot { pub toks: Vec<u32>, kv: Kv, pub points: Vec<Point>, used: u64 }
 
-impl Slot { fn bytes(&self) -> usize { self.kv.len() + self.points.iter().map(Point::bytes).sum::<usize>() } }
+impl Slot { fn pages(&self) -> impl Iterator<Item = &Page> { self.kv.pages.iter().chain(self.points.iter().flat_map(|p| p.state.pages())) } }
+
+/// bytes of the distinct pages of some slots
+fn distinct<'a>(slots: impl Iterator<Item = &'a Slot>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    slots.flat_map(Slot::pages).filter(|p| seen.insert(p.as_ptr())).map(|p| p.len()).sum()
+}
 
 /// a slot on its way into the engine
-pub struct Loaded { have: usize, kv: Arc<Vec<u8>>, pub points: Vec<Point>, n: usize }
+pub struct Loaded { kv: Kv, pub points: Vec<Point>, n: usize }
 
 impl Loaded {
     /// Put it into the engine, which then holds the first n tokens. GPU idle.
     pub fn apply(self, eng: &Engine) -> Vec<Point> {
-        eng.load_full(&self.kv, self.have, self.n);
-        eng.restore(&self.points.iter().find(|p| p.n == self.n).expect("the point found").state);
+        self.kv.apply(eng, self.n);
+        self.points.iter().find(|p| p.n == self.n).expect("the point found").state.apply(eng);
         self.points
     }
 }
@@ -78,19 +147,24 @@ impl Cache {
     pub fn park(&mut self, eng: &Engine, toks: &[u32], points: &[Point]) {
         let Some(n) = points.iter().map(|p| p.n).max() else { return };
         if !self.on() { return; }
-        let size = eng.full_bytes(n) + points.iter().map(Point::bytes).sum::<usize>();
-        if size > self.budget { return; }
-        self.insert(toks[..n].to_vec(), |budget_ok| budget_ok.then(|| Arc::new(eng.save_full(n))), points.to_vec(), size);
+        // pages shared with the parked conversation that has the longest opening in common
+        let base = self.slots.iter().max_by_key(|s| common(&s.toks, toks)).filter(|s| common(&s.toks, toks) >= ROWS);
+        let kv = Kv::capture(eng, n, base.map(|s| &s.kv));
+        let mut points = points.to_vec();
+        for p in &mut points {
+            if let Some(q) = self.slots.iter().filter(|s| s.toks.starts_with(&toks[..p.n])).flat_map(|s| &s.points).find(|q| q.n == p.n) { p.state.share(&q.state); }
+        }
+        self.insert(toks[..n].to_vec(), kv, points);
     }
-    fn insert(&mut self, toks: Vec<u32>, kv: impl FnOnce(bool) -> Option<Arc<Vec<u8>>>, points: Vec<Point>, size: usize) {
+    /// Add a slot, then drop the least recently used until the distinct pages fit the budget (the new one last).
+    fn insert(&mut self, toks: Vec<u32>, kv: Kv, points: Vec<Point>) {
         self.slots.retain(|s| !(toks.starts_with(&s.toks) && s.points.iter().all(|p| points.iter().any(|q| q.n == p.n))));
-        // make room first, so memory stays within the budget while copying
-        while self.slots.iter().map(Slot::bytes).sum::<usize>() + size > self.budget {
+        self.clock += 1;
+        self.slots.push(Slot { toks, kv, points, used: self.clock });
+        while distinct(self.slots.iter()) > self.budget {
             let Some(i) = (0..self.slots.len()).min_by_key(|&i| self.slots[i].used) else { break };
             self.slots.swap_remove(i);
         }
-        self.clock += 1;
-        if let Some(kv) = kv(size <= self.budget) { self.slots.push(Slot { toks, kv, points, used: self.clock }); }
     }
 
     /// The slot with the deepest usable point beyond `min` tokens: (slot index, its n).
@@ -104,7 +178,7 @@ impl Cache {
         self.clock += 1;
         self.slots[i].used = self.clock;
         let s = &self.slots[i];
-        let l = Loaded { have: s.toks.len(), kv: s.kv.clone(), points: s.points.iter().filter(|p| p.n <= n).cloned().collect(), n };
+        let l = Loaded { kv: s.kv.clone(), points: s.points.iter().filter(|p| p.n <= n).cloned().collect(), n };
         if s.points.iter().all(|p| p.n <= n) { self.slots.swap_remove(i); }
         l
     }
@@ -115,11 +189,9 @@ impl Cache {
     pub fn from_disk(&mut self, eng: &Engine, toks: &[u32], min: usize) -> bool {
         let Some(d) = &mut self.disk else { return false };
         let Some((head, kv, state)) = d.load(eng, toks, min) else { return false };
-        let size = kv.len() + state.0.len() + state.1.len();
-        if size > self.budget { return false; }
         let n = head.len();
-        self.insert(head, |_| Some(Arc::new(kv)), vec![Point { n, kind: Kind::Head, state: Arc::new(state) }], size);
-        true
+        self.insert(head, kv, vec![Point { n, kind: Kind::Head, state }]);
+        self.find(toks, min).is_some()
     }
     /// Save the first `p.n` tokens as a cartridge (in the background), unless there already is one. GPU idle.
     pub fn to_disk(&mut self, eng: &Engine, toks: &[u32], p: &Point) {
@@ -143,7 +215,7 @@ fn hash64(seed: u64, data: &[u8]) -> u64 {
     h ^ (h >> 33)
 }
 
-const MAGIC: &[u8; 8] = b"INKPFX01";
+const MAGIC: &[u8; 8] = b"INKPFX02";
 const HEAD: usize = 64;      // magic, key, tokens, cs, swa, kv bytes, payload hash, header hash
 
 struct Entry { path: PathBuf, toks: Vec<u32> }
@@ -183,8 +255,7 @@ impl Disk {
         let total = [4usize.checked_mul(h.n)?, h.cs, h.swa, h.kv].iter().try_fold(HEAD, |a, &x| a.checked_add(x))?;
         (len == total as u64).then_some(h)
     }
-    #[allow(clippy::type_complexity)]
-    fn load(&mut self, eng: &Engine, toks: &[u32], min: usize) -> Option<(Vec<u32>, Vec<u8>, (Vec<u8>, Vec<u8>))> {
+    fn load(&mut self, eng: &Engine, toks: &[u32], min: usize) -> Option<(Vec<u32>, Kv, State)> {
         loop {
             let i = (0..self.entries.len()).filter(|&i| { let t = &self.entries[i].toks; t.len() > min && t.len() < toks.len() && toks.starts_with(t) })
                 .max_by_key(|&i| self.entries[i].toks.len())?;
@@ -198,24 +269,30 @@ impl Disk {
             let _ = std::fs::remove_file(&e.path);
         }
     }
-    fn read(&self, eng: &Engine, e: &Entry) -> Option<(Vec<u8>, (Vec<u8>, Vec<u8>))> {
+    fn read(&self, eng: &Engine, e: &Entry) -> Option<(Kv, State)> {
         let mut f = std::fs::File::open(&e.path).ok()?;
         let h = self.header(&mut f)?;
         let (cs, swa) = eng.state_bytes();
         if h.n != e.toks.len() || h.cs != cs || h.swa != swa || h.kv != eng.full_bytes(h.n) { return None; }
         f.seek(std::io::SeekFrom::Start(HEAD as u64)).ok()?;
         let mut sum = 2u64;
-        let mut part = |len: usize| -> Option<Vec<u8>> { let mut b = vec![0u8; len]; f.read_exact(&mut b).ok()?; sum = hash64(sum, &b); Some(b) };
-        let (t, c, s, k) = (part(4 * h.n)?, part(cs)?, part(swa)?, part(h.kv)?);
+        let mut part = |len: usize| -> Option<Page> { let mut b = vec![0u8; len]; f.read_exact(&mut b).ok()?; sum = hash64(sum, &b); Some(b.into()) };
+        let t = part(4 * h.n)?;
+        let mut state = State::default();
+        for (len, out) in [(cs, &mut state.cs), (swa, &mut state.swa)] { for o in (0..len).step_by(PAGE) { out.push(part((len - o).min(PAGE))?); } }
+        let (blocks, row) = eng.full_shape();
+        let mut kv = Kv { n: h.n, pages: Vec::new() };
+        for _ in 0..blocks { for r in (0..h.n).step_by(ROWS) { kv.pages.push(part((h.n - r).min(ROWS) * row)?); } }
         let same = t.chunks_exact(4).zip(&e.toks).all(|(b, &x)| u32::from_le_bytes(b.try_into().unwrap()) == x);
-        (same && sum == h.sum).then_some((k, (c, s)))
+        (same && sum == h.sum).then_some((kv, state))
     }
     fn save(&mut self, eng: &Engine, toks: &[u32], p: &Point) {
         if self.entries.iter().any(|e| e.toks == toks) { return; }
         self.flush();
-        let kv = eng.save_full(p.n);
+        let kv = Kv::capture(eng, p.n, None);
         let tb: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let total = (HEAD + tb.len() + p.bytes() + kv.len()) as u64;
+        let (cs, swa) = eng.state_bytes();
+        let total = (HEAD + tb.len() + cs + swa + eng.full_bytes(p.n)) as u64;
         if total > self.limit { return; }
         self.trim(self.limit - total);
         let path = self.dir.join(format!("{:016x}{:016x}.inkpfx", self.key, hash64(3, &tb)));
@@ -223,14 +300,16 @@ impl Disk {
         let (key, state) = (self.key, p.state.clone());
         self.writer = Some(std::thread::spawn(move || {
             let mut sum = 2u64;
-            for b in [&tb, &state.0, &state.1, &kv] { sum = hash64(sum, b); }
+            let parts = || std::iter::once(&tb[..]).chain(state.pages().chain(&kv.pages).map(|p| &p[..]));
+            for b in parts() { sum = hash64(sum, b); }
             let mut h = MAGIC.to_vec();
-            for x in [key, (tb.len() / 4) as u64, state.0.len() as u64, state.1.len() as u64, kv.len() as u64, sum] { h.extend(x.to_le_bytes()); }
+            for x in [key, (tb.len() / 4) as u64, cs as u64, swa as u64, kv.pages.iter().map(|p| p.len() as u64).sum(), sum] { h.extend(x.to_le_bytes()); }
             h.extend(hash64(1, &h).to_le_bytes());
             let tmp = path.with_extension(format!("tmp{}", std::process::id()));
             let write = || -> std::io::Result<()> {
                 let mut f = std::fs::File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
-                for b in [&h, &tb, &state.0, &state.1, &kv] { f.write_all(b)?; }
+                f.write_all(&h)?;
+                for b in parts() { f.write_all(b)?; }
                 f.sync_all()?;
                 std::fs::rename(&tmp, &path)
             };
@@ -279,11 +358,41 @@ fn os_build() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn pt(n: usize, kind: Kind) -> Point { Point { n, kind, state: Arc::new((vec![0; 8], vec![0; 8])) } }
+    fn blob(len: usize, x: u8) -> Vec<u8> { (0..len).map(|i| (i as u8).wrapping_mul(31) ^ x).collect() }
+    fn state(x: u8) -> State { State { cs: vec![blob(8, x).into()], swa: State::split(&blob(2 * PAGE, x), None) } }
+    fn pt(n: usize, kind: Kind) -> Point { Point { n, kind, state: State::default() } }
     fn cache(budget: usize) -> Cache { Cache { slots: Vec::new(), budget, clock: 0, disk: None } }
     fn put(c: &mut Cache, toks: &[u32], points: Vec<Point>, kv: usize) {
-        let size = kv + points.iter().map(Point::bytes).sum::<usize>();
-        c.insert(toks.to_vec(), |ok| ok.then(|| Arc::new(vec![0; kv])), points, size);
+        c.insert(toks.to_vec(), Kv { n: toks.len(), pages: vec![blob(kv, toks[0] as u8).into()] }, points);
+    }
+    #[test]
+    fn equal_pages_are_stored_and_counted_once_and_unequal_ones_are_kept() {
+        let (blocks, row, n) = (2, 4, 2 * ROWS + 10);
+        let a: Vec<u8> = blob(blocks * n * row, 0);
+        let build = |data: &[u8], n: usize, base: Option<&Kv>| Kv::build(blocks, row, n, base, |b, r, len| unsafe { std::slice::from_raw_parts(data.as_ptr().add((b * n + r) * row), len) });
+        let k = build(&a, n, None);
+        assert_eq!(k.pages.len(), 6);
+        assert_eq!(k.pages.iter().flat_map(|p| p.iter().copied()).collect::<Vec<u8>>(), a);       // block after block: the file layout
+        let mut changed = a.clone();
+        changed[ROWS * row + 1] ^= 1;                                                             // block 0, page 1
+        let l = build(&changed, n, Some(&k));
+        assert_eq!((0..6).filter(|&i| Arc::ptr_eq(&k.pages[i], &l.pages[i])).collect::<Vec<_>>(), [0, 2, 3, 4, 5]);
+        assert_eq!(l.pages.iter().flat_map(|p| p.iter().copied()).collect::<Vec<u8>>(), changed);
+        // another length: whole pages are shared, the last partial one is not
+        let short: Vec<u8> = (0..blocks).flat_map(|b| a[b * n * row..][..(ROWS + 7) * row].to_vec()).collect();
+        let m = build(&short, ROWS + 7, Some(&k));
+        assert!(Arc::ptr_eq(&m.pages[0], &k.pages[0]) && Arc::ptr_eq(&m.pages[2], &k.pages[3]) && !Arc::ptr_eq(&m.pages[1], &k.pages[1]));
+        assert_eq!(m.pages.iter().flat_map(|p| p.iter().copied()).collect::<Vec<u8>>(), short);
+        let (s, mut t, u) = (state(1), state(1), state(2));
+        t.share(&u);
+        assert!(!Arc::ptr_eq(&t.swa[0], &u.swa[0]));
+        t.share(&s);
+        assert!(t.pages().zip(s.pages()).all(|(x, y)| Arc::ptr_eq(x, y)));
+        let slot = |kv: &Kv, st: &State| Slot { toks: vec![1], kv: kv.clone(), points: vec![Point { n: 1, kind: Kind::Head, state: st.clone() }], used: 0 };
+        let one = distinct([slot(&k, &s)].iter());
+        assert_eq!(one, a.len() + 8 + 2 * PAGE);
+        assert_eq!(distinct([slot(&k, &s), slot(&k, &t)].iter()), one);
+        assert_eq!(distinct([slot(&k, &s), slot(&l, &t)].iter()), one + ROWS * row);
     }
     #[test]
     fn points_need_every_token_and_a_next_one() {
@@ -306,9 +415,11 @@ mod tests {
         let mut c = cache(300);
         put(&mut c, &[1; 10], vec![pt(8, Kind::Last)], 100);
         put(&mut c, &[2; 10], vec![pt(8, Kind::Last)], 100);
-        put(&mut c, &[3; 10], vec![pt(8, Kind::Last)], 100);
-        assert!(c.slots.iter().map(Slot::bytes).sum::<usize>() <= 300);
-        assert!(c.find(&[1; 12], 0).is_none() && c.find(&[2; 12], 0).is_some() && c.find(&[3; 12], 0).is_some());
+        c.slots[0].used = 9;                                                      // resumed since: the second goes first
+        c.clock = 9;
+        put(&mut c, &[3; 10], vec![pt(8, Kind::Last)], 120);
+        assert!(distinct(c.slots.iter()) <= 300);
+        assert!(c.find(&[1; 12], 0).is_some() && c.find(&[2; 12], 0).is_none() && c.find(&[3; 12], 0).is_some());
         put(&mut c, &[4; 10], vec![pt(8, Kind::Last)], 1000);                   // too big: not kept
         assert!(c.find(&[4; 12], 0).is_none());
     }
