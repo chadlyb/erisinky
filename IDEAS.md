@@ -2,7 +2,7 @@
 
 Everything considered but not (yet) chosen, with its evidence, and what was ruled out, so it isn't tried twice. Chosen work is in [TODO.md](TODO.md) (engine) and [inkserve/TODO.md](inkserve/TODO.md) (server). When an idea is picked, move it there; when it's done or dropped, move it to the last sections with the result.
 
-Numbers marked *ours* were measured here (40-core M5 Max, 2026-11-29, `native-q8rest-o6` unless noted). Others are their authors' claims, mostly on other hardware; none of those were reproduced.
+Numbers marked *ours* were measured here (M5, 2026-11-29, `native-q8rest-o6` unless noted). Others are their authors' claims, mostly on other hardware; none of those were reproduced.
 
 ## Sources
 
@@ -26,8 +26,8 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
   - But checking costs too much here: a verify pass over 2 / 3 / 4 / 6 / 8 tokens takes 17.4 / 20.2 / 23.9 / 33.3 / 41.5 ms at 2K, against 11.1 ms for a plain step (5 and 7 tokens, used below for depth 4 and 6, are interpolated). Projected speed over plain (assuming a 3 ms draft and 1 ms host time, neither measured for DFlash2): 1.09 / 1.11 / 1.05 / 0.98 / 0.87× at depth 2 / 3 / 4 / 5 / 7, and 1.14× with the width chosen by confidence (1.10–1.19× for a 4–2 ms draft). Perfect foresight: 1.54×.
   - DSpark in the same test, real wall time: 1.06× adaptive, 1.07× always depth 3 (the same projection gave 1.10×, so it is about 3% optimistic). So DFlash2 would add a few percent over DSpark, for a new drafter's kernels.
   - Its authors' 2–2.7× and inkspren's +27% come from GPUs where a verify pass is relatively cheaper. What would change the verdict: a cheaper verify pass (at T = 4 the experts alone time at 15 ms of its 23.9).
-- **Draft length from confidence** (inkspren: +6.7%, 10 of 10 runs). In the projection above it is worth about 3% over the best fixed depth for DFlash2. DSpark's costs are constants (`COST` in `src/serve.rs`), measured on this M5 Max before the split count changed; its adaptive mode (95.1 tok/s) is not better than always depth 3 (96.2) here. Costs timed at run time would break "a seed always gives the same reply"; remeasured fixed costs would not.
-- **Split count on other GPUs.** 24 is the best on a 40-core M5 Max (*ours*: +4% / +12% / +27% at 5K / 19K / 54K); every other GPU still uses 8. Only for others who run this: sweep `INK_SPLITS`.
+- **Draft length from confidence** (inkspren: +6.7%, 10 of 10 runs). In the projection above it is worth about 3% over the best fixed depth for DFlash2. DSpark's costs are constants (`COST` in `src/serve.rs`), measured on this M5 before the split count changed; its adaptive mode (95.1 tok/s) is not better than always depth 3 (96.2) here. Costs timed at run time would break "a seed always gives the same reply"; remeasured fixed costs would not.
+- **Split count on other GPUs.** 24 is the best on the M5 here (*ours*: +4% / +12% / +27% at 5K / 19K / 54K); every other GPU still uses 8. Only for others who run this: sweep `INK_SPLITS`.
 - **4-bit K/V cache** (inky, erisinky; `--kv4`). inky: 72.9 against 43.0 tok/s for its 8-bit cache at 42K, one stream, M5 Max; mean KL 0.007–0.017. Lossy. In our server benchmark inky's default 4-bit mode was 3–6% slower than its exact mode (*ours*, ~17K). Needs a drift check like `kv8`.
 - **Fuse small decode kernels** (inky `23ca8b2`, chrispatil). *Ours*: mixes, combine, router and controllers take ~2.4 of 11.3 ms per step at 2K. `k_mix` already runs 768 threads at 3 elements each, close to where chrispatil's +4.6% and +2.3% ended. Expect 1–2% per fusion. chrispatil's other gain: score saved states one barrier group earlier (+2.7%).
 - **8-row MoE tile in prefill** (chrispatil): +3.0%, M3 Max. Not checked against our tile sizes.
@@ -87,4 +87,4 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 ## Done
 
-2026-11-29/30, all in `inkserve`: the window scratch is zeroed, invalid logits and failed GPU commands stop the reply, control tokens in text stay text, 24 splits on an M5 Max, inkconvert checks, parked conversations, cartridges, shared pages, keep-alives.
+2026-11-29/30, all in `inkserve`: the window scratch is zeroed, invalid logits and failed GPU commands stop the reply, control tokens in text stay text, 24 splits on an M5, inkconvert checks, parked conversations, cartridges, shared pages, keep-alives.

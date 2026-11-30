@@ -11,7 +11,7 @@ This fork makes erisinky run Inkling 2 Mini closer to how its makers released it
 
 ## Results and experiments
 
-All numbers are from an M5 Max (40-core GPU, 128 GB), measured 2026-11-22 to 2026-11-23.
+All numbers are from an M5, measured 2026-11-22 to 2026-11-23.
 
 ### Accuracy
 

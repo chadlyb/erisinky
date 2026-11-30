@@ -23,7 +23,7 @@ Details: [ARCHITECTURE.md](ARCHITECTURE.md). Terms: [GLOSSARY.md](GLOSSARY.md). 
 
 ## Requirements
 
-- An Apple silicon Mac with Metal 4 (built and tested on an M5 Max).
+- An Apple silicon Mac with Metal 4 (built and tested on an M5).
 - The engine at the repository's root, built: `cargo build --release --locked` there gives `target/release/inkling`.
 - A GGUF the engine loads. `native-q8rest-o6` (recommended) is built with `tools/inkconvert`, and so is the DSpark drafter. The repository's README has the steps. The Q4_K_M from `lmstudio-community/Inkling-2-Mini-GGUF` also works, with more drift.
 - ~17.6 GB of memory for the weights, plus the KV cache: 32 KiB per token of context, plus 160 MiB for the sliding-window layers.

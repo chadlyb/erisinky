@@ -6,7 +6,7 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
 
 - **Optional: `attn-q6-out-q6`:** +6.4% decode, with drift at omlx oQ4e's level. Worth it if that speed matters more than the drift (NATIVE.md).
 - **Attention at long context.** At 30K, attention takes ~5 ms of a 15 ms step. It reads the K/V cache well below the weights' rate (inky's notes, on other hardware: ~210 vs ~565 GB/s). Options:
-  - a faster split-K kernel. The split count is done for a 40-core M5 Max: 24 instead of 8, +27% at 54K
+  - a faster split-K kernel. The split count is done for the M5 here: 24 instead of 8, +27% at 54K
   - the 8-bit cache (`--kv8`, not exact), the cheap one. It needs a drift check.
 - **More decode speed for the 8-bit file.** The decode kernels are tuned (NATIVE.md → Decode layout): `native-q8rest-o6` decodes 6–8% below Q4_K_M. What's left:
   - the small, latency-bound kernels (loop controllers, router, mixes, combine): ~2.3 ms per step for ~0.3 ms of data. Fuse them.
