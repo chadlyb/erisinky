@@ -5,7 +5,7 @@
 inkserve (Go) starts `inkling serve` (Rust) as a child process and talks to it over its stdin and stdout. If the engine exits, inkserve exits with status 1, so a supervisor can restart both. Closing the engine's stdin stops it.
 
 The engine side is [src/serve.rs](../src/serve.rs). The engine changes it relies on (native weights, GPU sampling, the verify pass, DSpark) are listed in [MYCHANGES.md](../MYCHANGES.md). Two invariants keep upstream speed-ups easy to pick up:
-- Q4_K_M's logits are bit-identical to stock erisinky.
+- Q4_K_M's prefill logits are bit-identical to stock erisinky's. Decode steps can round differently where the split count differs (24 on an M5 Max).
 - Prefill is bit-identical with and without the verify kernels, which run only inside `encode_verify`.
 
 ## Engine protocol

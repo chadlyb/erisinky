@@ -16,6 +16,8 @@ prefill fix), plus my changes:
 
 [MYCHANGES.md](MYCHANGES.md) has the summary, the numbers and experiments, and the details, including how to build.
 
+What changed from upstream, and why: [CHANGES.md](CHANGES.md).
+
 My changes are Copyright (C) 2026 Rewt. They are free software under the same terms as erisinky: the GNU General Public
 License, version 3 or (at your option) any later version. See [LICENSE](LICENSE) and the License section below.
 
