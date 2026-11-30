@@ -39,12 +39,11 @@
 //! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 3).
 
 use crate::engine::{Drafter, Engine, SampArgs, EXT, VERIFY_BATCH};
-use crate::prefix::{add_point, best_point, common, Cache, Kind, Point};
+use crate::prefix::{add_point, best_point, common, Cache, Kind, Point, State};
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
 use std::io::{BufRead, Read, Write};
-use std::sync::Arc;
 use std::time::Instant;
 
 /// shortest system prompt (with tools) worth a restore point, and shortest shared opening past what is cached, in tokens
@@ -422,7 +421,10 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         // this request would lose a restore point of the live conversation (it is another one, or goes back): park it
         let keep = if taken.is_some() { 0 } else { in_live };
         if cache.on() && points.iter().any(|p| p.n > keep) && !whole {
-            if sess.n_past == live.len() { add_point(&mut points, Point { n: live.len(), kind: Kind::End, state: Arc::new(eng.snapshot()) }); }
+            if sess.n_past == live.len() {
+                let state = State::capture(&eng, points.iter().max_by_key(|p| p.n).map(|p| &p.state));
+                add_point(&mut points, Point { n: live.len(), kind: Kind::End, state });
+            }
             cache.park(&eng, &live, &points);
         }
         let (cached, from) = if let Some(l) = taken {
@@ -435,7 +437,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         } else if whole {
             (in_live, "live")
         } else if in_live > 0 {
-            eng.restore(&points.iter().find(|p| p.n == in_live).unwrap().state);
+            points.iter().find(|p| p.n == in_live).unwrap().state.apply(&eng);
             sess.n_past = in_live;
             (in_live, "point")
         } else {
@@ -470,7 +472,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
             let mut at = cached;
             for (c, kind) in cuts {
                 feed(&eng, &mut sess, &toks[at..c]);
-                let p = Point { n: c, kind, state: Arc::new(eng.snapshot()) };
+                let p = Point { n: c, kind, state: State::capture(&eng, points.iter().max_by_key(|p| p.n).map(|p| &p.state)) };
                 if kind == Kind::Head { new_head = Some(p.clone()); }
                 add_point(&mut points, p);
                 at = c;

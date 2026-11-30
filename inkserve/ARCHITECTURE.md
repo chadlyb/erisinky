@@ -41,7 +41,7 @@ A prompt continues from whichever of these reaches deepest into it (`from=` in t
 3. `slot`: **a restore point of a parked conversation,** or a cartridge.
 4. `cold`: nothing, a full prefill.
 
-**Parking.** A request that would lose a point of the live conversation parks it first: its full-attention K/V (32 KiB per token) and its points (about 160 MiB each) are copied to memory, up to `-cache-gb` (default 4; 0 turns all of this off). The least recently used go first. So two or three conversations that take turns each resume in a fraction of a second.
+**Parking.** A request that would lose a point of the live conversation parks it first: its full-attention K/V (32 KiB per token) and its points (up to 160 MiB each) are copied to memory, up to `-cache-gb` (default 4; 0 turns all of this off). They are kept in pages, and a page with the same bytes as one already held is stored and counted once, so a shared opening and nearby points cost little extra. The bytes are compared, not only the tokens: generated tokens can have slightly different K/V from the same tokens prefilled. The least recently used go first. So two or three conversations that take turns each resume in a fraction of a second.
 
 **Cartridges.** With `-cache-dir`, the point before the first user message is written to disk after the reply (1,024 tokens or more), so a restart doesn't prefill the system prompt again. A cartridge is used only by the same engine binary, model file, GPU, OS build, K/V format and `INK_*` settings, only for exactly the same tokens, and only if its checksum holds. It contains the prompt: the folder must be private (0700). `-cache-disk-gb` limits the folder.
 
