@@ -10,13 +10,13 @@ The engine side is [src/serve.rs](../src/serve.rs). The engine changes it relies
 
 ## Engine protocol
 
-It's line-based, with one request at a time:
+It's line-based. Requests overlap, up to the engine's lanes; more wait in the engine. A request with `id=ID` gets every line back with `@ID ` in front; inkserve always sends one.
 
 | Direction | Line | Meaning |
 |---|---|---|
-| → engine | `G max= temp= top_p= top_k= seed= budget= mark= len=N` + N bytes | generate from this prompt text. With `mark=1` (inkserve) only control tokens right after a 0xFF byte count, and text that spells one stays text; without it every literal control token counts |
-| → engine | `X` | stop the running generation |
-| ← engine | `R ctx= vocab= eos=` | loaded (once) |
+| → engine | `G id= max= temp= top_p= top_k= seed= budget= mark= len=N` + N bytes | generate from this prompt text. With `mark=1` (inkserve) only control tokens right after a 0xFF byte count, and text that spells one stays text; without it every literal control token counts |
+| → engine | `X`, `X ID` | stop a request, running or waiting |
+| ← engine | `R ctx= vocab= eos= lanes=` | loaded (once) |
 | ← engine | `P prompt= cached= us= h= from=` | prefill done; `h` hashes the last logits, for tests |
 | ← engine | `T ID s\|n HEX` | one token: control (`s`) or text (`n`), its bytes in hex |
 | ← engine | `E REASON gen= think= us=` | end: `stop`, `length`, `cancel`, `context` or `error` (a GPU command failed, or invalid logits) |
@@ -50,6 +50,34 @@ Every reuse gives the logits of a whole-prompt prefill, bit for bit (`engine/pre
 Why two tokens: after the snapshot, the last two prompt tokens are prefilled together. Prefill results don't depend on where a prompt is split, so a cached request gives bit-identical logits to a whole-prompt prefill (`proto_test.py` checks the hashes).
 
 **Upstream bug avoided:** at erisinky `3890bd5`, a *one-token* prefill on a freshly allocated batch arena gives wrong logits: the reply starts with junk tokens. Two tokens or more are fine. So `feed()` sends single tokens through a decode step instead. The cause: `mix_t` sent a one-token batch to the decode mix kernel. Upstream pull request #2, merged in this repository, fixes it (the inky fork found it too, `715c0b6`). `feed()` keeps the decode step, which is the cheaper way to feed one token.
+
+## Lanes
+
+A lane is a context of its own: full-attention K/V, sliding-window rings, convolution state. The engine holds one at a time, and changing over swaps the buffers (`Engine::swap_kv`); nothing is copied. The weights and the working memory are shared. Running requests take turns: 2,048 tokens of prefill, or 250 ms of decoding. A new request goes first. Alone, a request is not cut up, and runs as fast as with one lane.
+
+**Which lane.** Conversations are told apart by their tokens; clients send no id.
+- A request continues in the lane that holds its conversation.
+- Another conversation gets a new lane, if there are fewer than `-lanes` and 25% of the Mac's memory would stay free. It starts from the longest opening any lane, parked conversation or cartridge has.
+- Otherwise it takes an idle lane, whose conversation is parked, or waits for one.
+- If a running prefill is about to compute an opening it shares (1,024 tokens or more), it waits for that instead of computing it too.
+- After 10 minutes without a request, or with less than 15% of the memory free, the idle lanes but the last are parked and freed.
+
+**Exact.** A request's tokens and logits are those it has alone, bit for bit (`engine/lanes_test.py`): its state is its own, prefill doesn't depend on where it is split, and the draws depend on the seed and the position only. A request that fails (invalid logits, a GPU command error) ends alone; its context is cleared.
+
+**What it's good for.** It cuts waiting, not work. Measured on an M5 Max (`native-q8rest-o6`, 2026-11-30), four lanes against one request after the other:
+
+| | One after the other | 4 lanes |
+|---|---|---|
+| First token of a short request during a 1,500-token reply | 15.9 s | 0.2 s |
+| ... during a 30K-token prefill | 20.0 s | 1.2–1.7 s |
+| 2 agents (~18K prompts, 250-token replies): median first token / average turn | 4.6 / 8.8 s | 1.9 / 9.6 s |
+| 3 agents | 8.4 / 12.6 s | 1.5 / 14.1 s |
+| 4 agents | 12.1 / 16.4 s | 1.5 / 18.4 s |
+| 8 agents | 27.0 / 31.2 s | 16.8 / 33.7 s |
+
+Agents with equal work finish each turn 8–12% later, because they share the GPU, and all of them together 2% later. A client that acts only on complete replies gains nothing in that case: use `-lanes 1`. One stream keeps its speed; a new short conversation in a lane of its own costs about 17 ms more. Conversations that take turns start a turn sooner, as nothing is copied: 188 against 278 ms at 45K tokens, 156 against 182 at 7K.
+
+With DSpark or `--kv-disk` there is one lane: their state belongs to one context. A request stopped in its prefill keeps what it has computed, so a retry goes on from there.
 
 ## Thinking budget
 

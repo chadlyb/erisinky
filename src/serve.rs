@@ -1,13 +1,15 @@
 //! `inkling serve`: a long-lived engine for a front end (inkserve) that talks to it over stdin and stdout.
 //!
-//! One request runs at a time. The protocol is line-based:
+//! Up to `lanes` requests run interleaved, each in its own context (INKSERVE_LANES, default 1; always 1 with DSpark or
+//! --kv-disk). Others wait. The protocol is line-based:
 //!
 //! front end -> engine
 //!   `G key=val ... len=N` then N bytes of prompt text, with control tokens written literally (`<|message_user|>`)
 //!     With `mark=1` only control tokens right after a 0xFF byte count; the rest is plain text whatever it spells
-//!   `X` while a generation runs: stop it
+//!   `X` (or `X ID`) while a request waits or runs: stop it
 //! engine -> front end
-//!   `R ctx=N vocab=N eos=ID` once, when the model is loaded
+//!   `R ctx=N vocab=N eos=ID lanes=N` once, when the model is loaded
+//!   then, for a request with `id=ID`, every line starts with `@ID `:
 //!   `P prompt=N cached=N us=N h=HASH from=live|point|slot|cold` after the prefill (cached: prompt tokens reused)
 //!   `T ID s|n HEX` per generated token (s: control token; HEX: the token's bytes)
 //!   `E REASON gen=N think=N us=N` at the end. REASON: stop | length | cancel | context | error
@@ -15,13 +17,18 @@
 //!     If the GPU then refuses even a trivial command, the engine exits with status 1)
 //!   `F MESSAGE` for a malformed request
 //!
-//! Request keys: max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
+//! Request keys: id (a word, for requests that overlap), max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
+//!
+//! Interleaving. Each running request has its own K/V cache, rings and convolution state (`Conv`); changing over swaps the
+//! engine's buffers, with the GPU idle. The running requests take turns: a chunk of prefill, or SLICE of decoding. A new one goes
+//! first. Nothing a request computes depends on the others, so its tokens are the same as alone (the draws depend on the seed and
+//! the position only). A request waits while a running prefill is about to compute an opening they share.
 //!
 //! Prefix cache. The full-attention K/V only grows, so any prefix of it stays valid. The sliding-window rings and the
 //! convolution state are overwritten as the context advances, so going back needs a copy of them: a restore point. A prompt
 //! continues from whichever reaches deepest into it:
-//!   - the whole live context, if the prompt extends it (the client sent back exactly what was generated),
-//!   - a restore point of the live context, taken two tokens before the end of each prompt (the client re-rendered the reply
+//!   - a whole live context (of an idle lane), if the prompt extends it (the client sent back exactly what was generated),
+//!   - a restore point of a live context, taken two tokens before the end of each prompt (the client re-rendered the reply
 //!     differently, e.g. without reasoning), before the first user message, and where a prompt parted from another one,
 //!   - a restore point of a parked conversation. One is parked when a request would lose its points (prefix.rs), within
 //!     INKSERVE_CACHE_GB of memory (default 4, 0 = off: one conversation, points at prompt ends only),
@@ -39,28 +46,40 @@
 //! speculatively instead (`gen_dspark`): the drafter proposes DEPTH tokens, one verify pass checks them, and standard
 //! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 3).
 
-use crate::engine::{Drafter, Engine, SampArgs, EXT, VERIFY_BATCH};
+use crate::engine::{Drafter, Engine, KvBufs, SampArgs, EXT, VERIFY_BATCH};
 use crate::prefix::{add_point, best_point, common, Cache, Kind, Point, State};
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read, Write};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// shortest system prompt (with tools) worth a restore point, and shortest shared opening past what is cached, in tokens
 const MIN_HEAD: usize = 256;
 const MIN_SPLIT: usize = 1024;
 /// shortest system prompt worth a cartridge on disk
 const MIN_DISK: usize = 1024;
+/// a turn, when several requests run: decoding time, or tokens of prefill
+const SLICE: Duration = Duration::from_millis(250);
+const QUANTUM: usize = 2048;
+/// contexts beyond one are parked and freed after this long without a request, or once memory is short
+const IDLE: Duration = Duration::from_secs(600);
+/// least share of the Mac's memory that a new context must leave free, in percent (kern.memorystatus_level), and the share
+/// under which idle contexts go
+const FREE_NEW: usize = 25;
+const FREE_IDLE: usize = 15;
 
-struct Req { max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize, mark: bool }
+struct Req { id: String, max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize, mark: bool }
 
 fn parse_req(line: &str) -> Result<Req, String> {
-    let mut r = Req { max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
+    let mut r = Req { id: String::new(), max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
     for kv in line.split_whitespace().skip(1) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad field {kv}"))?;
         let bad = || format!("bad value {kv}");
         match k {
+            "id" => r.id = v.into(),
             "max" => r.max = v.parse().map_err(|_| bad())?,
             "temp" => r.temp = v.parse().map_err(|_| bad())?,
             "top_p" => r.top_p = v.parse().map_err(|_| bad())?,
@@ -146,46 +165,57 @@ fn feed(eng: &Engine, sess: &mut Session, toks: &[u32]) {
 /// exact (Gumbel-max over the whole vocabulary, softcap and temperature applied), and the thinking budget runs on the GPU
 /// too (k_sampstate); the CPU mirrors it for the counts. The step for the stop token runs as well: the template writes
 /// that token after every assistant message, so the state it leaves is the next prompt's, and `live` gets the token.
-/// Returns the end reason; `gen` and `think_n` count as in the CPU loop.
-#[allow(clippy::too_many_arguments)]
-fn gen_chained(eng: &Engine, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer, think: u32, end: u32,
-               input: &mut impl BufRead, out: &mut impl Write, gen: &mut usize, think_n: &mut usize) -> &'static str {
+/// Returns the end reason, or None if `yields` asked for a pause: the state is complete up to `live`, and the next call goes on.
+fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u32, end: u32, out: &mut impl Write,
+               stop: &mut dyn FnMut() -> bool, yields: &mut dyn FnMut() -> bool) -> Option<&'static str> {
+    let r = &j.r;
     let state = eng.max_ctx;                     // spare token slots past the context hold the sampler's state
-    eng.set_tokens(state, &[0, 0, 0]);
+    let (saved, resumed) = j.chain.map_or(([0u32; 4], false), |s| (s, true));
+    eng.set_tokens(state, &saved[..3]);
     eng.samp.set(Some(SampArgs { n: eng.n_vocab as u32, seed_lo: r.seed as u32, seed_hi: (r.seed >> 32) as u32, think, end,
                                  budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, ..Default::default() }));
     let allowed = |gen: usize, q: usize| gen < r.max && q + 2 < eng.max_ctx;
     // commit the step that consumes toks[q]; growing the cache needs an idle GPU, so wait for `prev` first if it must grow
-    let commit = |q: usize, prev: &crate::metal::CmdBuf| {
-        if q >= eng.kv_capacity() { prev.waitUntilCompleted(); eng.gen_reserve(q); }
+    let commit = |q: usize, prev: Option<&crate::metal::CmdBuf>| {
+        if q >= eng.kv_capacity() { if let Some(p) = prev { p.waitUntilCompleted(); } eng.gen_reserve(q); }
         eng.step(q, true, true)
     };
-    let mut q = sess.n_past;                     // position of the next token to stream
-    let first = eng.gpu.cmd();
-    eng.encode_sample(&first, q - 1);
-    first.commit();
-    let mut ready = first;                       // completes once toks[q] is final
-    let mut consuming = if allowed(0, q) { Some(commit(q, &ready)) } else { None };
-    let mut thinking = false;
+    let mut q = c.sess.n_past;                   // position of the next token to stream
+    let mut ready = if resumed { eng.set_tokens(q, &saved[3..]); None } else {
+        let first = eng.gpu.cmd();
+        eng.encode_sample(&first, q - 1);
+        first.commit();
+        Some(first)                              // completes once toks[q] is final
+    };
+    let mut consuming = if allowed(j.gen, q) { Some(commit(q, ready.as_ref())) } else { None };
     let reason = loop {
-        if !allowed(*gen, q) { break "length"; }
-        ready.waitUntilCompleted();
+        if !allowed(j.gen, q) { break Some("length"); }
+        if let Some(cb) = &ready { cb.waitUntilCompleted(); }
         let tok = eng.token_at(q);
         let step = consuming.take().expect("the step for an allowed token is committed");
-        if eng.bad_logits() { ready = step; break "error"; }
-        sess.n_past = q + 1;
-        live.push(tok);
-        if tok == tk.eos { ready = step; break "stop"; }
-        writeln!(out, "T {tok} {} {}", if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
+        if eng.bad_logits() { ready = Some(step); break Some("error"); }
+        c.sess.n_past = q + 1;
+        c.live.push(tok);
+        if tok == tk.eos { ready = Some(step); break Some("stop"); }
+        writeln!(out, "{}T {tok} {} {}", j.tag, if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
         out.flush().unwrap();
-        *gen += 1;
-        if tok == think { thinking = true; } else if tok == end { thinking = false; } else if thinking { *think_n += 1; }
-        if cancelled(input) { ready = step; break "cancel"; }
+        j.gen += 1;
+        if tok == think { j.thinking = true; } else if tok == end { j.thinking = false; } else if j.thinking { j.think_n += 1; }
+        if stop() { ready = Some(step); break Some("cancel"); }
         q += 1;
-        if allowed(*gen, q) { consuming = Some(commit(q, &step)); }
-        ready = step;
+        if allowed(j.gen, q) {
+            if yields() {
+                step.waitUntilCompleted();       // it drew toks[q]
+                if eng.bad_logits() { ready = Some(step); break Some("error"); }
+                j.chain = Some([eng.token_at(state), eng.token_at(state + 1), eng.token_at(state + 2), eng.token_at(q)]);
+                ready = None;
+                break None;
+            }
+            consuming = Some(commit(q, Some(&step)));
+        }
+        ready = Some(step);
     };
-    ready.waitUntilCompleted();
+    if let Some(cb) = &ready { cb.waitUntilCompleted(); }
     eng.samp.set(None);
     reason
 }
@@ -209,7 +239,7 @@ fn gen_chained(eng: &Engine, sess: &mut Session, live: &mut Vec<u32>, r: &Req, t
 /// stop token). The draws differ from `gen_chained`'s (another random stream), with the same distribution.
 #[allow(clippy::too_many_arguments)]
 fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi: usize, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer,
-              think: u32, end: u32, input: &mut impl BufRead, out: &mut impl Write, gen: &mut usize, think_n: &mut usize) -> &'static str {
+              think: u32, end: u32, stop: &mut dyn FnMut() -> bool, out: &mut impl Write, tag: &str, gen: &mut usize, think_n: &mut usize) -> &'static str {
     if r.max == 0 { return "length"; }
     let state = eng.max_ctx;                     // the sampler state slots: [thinking, thinking tokens, think banned]
     eng.set_tokens(state, &[0, 0, 0]);
@@ -238,7 +268,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
     let mut emit = |tok: u32, pos: usize, gen: &mut usize, think_n: &mut usize, thinking: &mut bool| -> Option<&'static str> {
         live.push(tok);
         if tok == tk.eos { return Some("stop"); }
-        writeln!(out, "T {tok} {} {}", if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
+        writeln!(out, "{tag}T {tok} {} {}", if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
         out.flush().unwrap();
         *gen += 1;
         if tok == think { *thinking = true; } else if tok == end { *thinking = false; } else if *thinking { *think_n += 1; }
@@ -278,7 +308,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
                 cur.waitUntilCompleted();
                 q += 1;
                 reason = if eng.bad_logits() { Some("error") } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
-                if reason.is_none() && cancelled(input) { reason = Some("cancel"); }
+                if reason.is_none() && stop() { reason = Some("cancel"); }
                 match next {
                     Some(nx) if reason.is_some() => { inflight = Some(nx); break; }
                     Some(nx) => cur = nx,
@@ -330,7 +360,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
         q += k;
         sess.n_past = q;
         eng.set_tokens(state, &[thinking as u32, *think_n as u32, ban as u32]);
-        if reason.is_none() && cancelled(input) { reason = Some("cancel"); }
+        if reason.is_none() && stop() { reason = Some("cancel"); }
         // draft j was seen if all before it were accepted
         for (j, a) in acc_p.iter_mut().enumerate().take((acc + 1).min(depth)) { *a += 0.1 * ((j < acc) as u32 as f64 - *a); }
         by_depth[depth] += 1;
@@ -361,192 +391,545 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
-/// True if the front end sent `X` (stop). Checks stdin without blocking.
-fn cancelled(input: &mut impl BufRead) -> bool {
-    let mut fds = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    if unsafe { libc::poll(&mut fds, 1, 0) } <= 0 { return false; }
-    let mut line = String::new();
-    input.read_line(&mut line).unwrap_or(0) == 0 || line.trim() == "X"
+/// what the front end sent
+enum Msg { Request(Req, Vec<u8>), Bad(String, String), Stop(String) }
+
+/// Requests and stops, read by a thread so that a running one can look for them without blocking.
+struct Inbox {
+    rx: Receiver<Msg>,
+    new: VecDeque<(Req, Vec<u8>)>,
+    bad: Vec<(String, String)>,
+    ids: HashMap<String, usize>,     // requests accepted and not finished
+    stops: HashSet<String>,
+    eof: bool,
+}
+
+impl Inbox {
+    fn open() -> Inbox {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut input = std::io::stdin().lock();
+            loop {
+                let mut line = String::new();
+                if input.read_line(&mut line).unwrap_or(0) == 0 { return; }      // front end gone: the channel closes
+                let line = line.trim_end();
+                let id = |k: &str| line.split_whitespace().find_map(|f| f.strip_prefix(k)).unwrap_or("").to_string();
+                let m = if line.is_empty() { continue } else if line == "X" || line.starts_with("X ") { Msg::Stop(line[1..].trim().into()) } else {
+                    match parse_req(line) {
+                        Ok(r) => {
+                            let mut body = vec![0u8; r.len];
+                            if input.read_exact(&mut body).is_err() { return; }
+                            Msg::Request(r, body)
+                        }
+                        Err(e) => Msg::Bad(id("id="), e),
+                    }
+                };
+                if tx.send(m).is_err() { return; }
+            }
+        });
+        Inbox { rx, new: VecDeque::new(), bad: Vec::new(), ids: HashMap::new(), stops: HashSet::new(), eof: false }
+    }
+    fn take(&mut self, m: Msg) {
+        match m {
+            Msg::Request(r, b) => {
+                let n = self.ids.entry(r.id.clone()).or_insert(0);
+                if *n > 0 && !r.id.is_empty() { self.bad.push((r.id.clone(), "this id is in use".into())); return; }
+                *n += 1;
+                self.new.push_back((r, b));
+            }
+            Msg::Bad(id, e) => self.bad.push((id, e)),
+            Msg::Stop(id) => if self.ids.contains_key(&id) { self.stops.insert(id); }      // else it arrived after the reply ended
+        }
+    }
+    fn poll(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(m) => self.take(m),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => { self.eof = true; return; }
+            }
+        }
+    }
+    /// Wait for something. False: `d` passed without.
+    fn wait(&mut self, d: Option<Duration>) -> bool {
+        let m = match d { Some(d) => self.rx.recv_timeout(d), None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        match m {
+            Ok(m) => self.take(m),
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => self.eof = true,
+        }
+        true
+    }
+    /// True if the front end stopped this request or is gone.
+    fn cancelled(&mut self, id: &str) -> bool { self.poll(); self.eof || self.stops.contains(id) }
+    fn finished(&mut self, id: &str) {
+        if let Some(n) = self.ids.get_mut(id) { *n -= 1; if *n == 0 { self.ids.remove(id); } }
+        self.stops.remove(id);
+    }
+}
+
+/// a context: what the engine holds while it is the active one, and its buffers (`kv`) while it is not
+struct Conv<'a> {
+    kv: Option<KvBufs>,
+    sess: Session<'a>,
+    live: Vec<u32>,         // tokens whose state it holds, in order
+    points: Vec<Point>,     // where `live` can be resumed
+    // the highest position whose tap (DSpark) was written, and the lowest whose tap is this conversation's
+    tap_lo: usize, tap_hi: usize,
+    busy: bool,
+    used: u64,
+}
+
+impl Conv<'_> {
+    /// how much of `toks` it can continue from, and whether that is all of it (not only up to a point)
+    fn reach(&self, toks: &[u32]) -> (usize, bool) {
+        if !self.live.is_empty() && toks.len() > self.live.len() && toks.starts_with(&self.live) { return (self.live.len(), true); }
+        (best_point(&self.points, &self.live, toks).map_or(0, |p| p.n), false)
+    }
+}
+
+/// a request that waits for a lane, or for an opening that another one is prefilling
+struct Waiting { r: Req, toks: Vec<u32> }
+
+/// a running request
+struct Job {
+    r: Req,
+    tag: String,
+    conv: usize,
+    toks: Vec<u32>,
+    cached: usize,
+    from: &'static str,
+    at: usize,                               // prefilled up to here
+    cuts: VecDeque<(usize, Kind)>,           // restore points to take on the way
+    new_head: Option<Point>,
+    started: bool,                           // generation began
+    chain: Option<[u32; 4]>,                 // gen_chained's pause: the sampler's state and the next token
+    logits: Option<Vec<f32>>,                // the CPU loop's pause: the logits to sample from
+    pick: Pick,
+    gen: usize, think_n: usize, thinking: bool, budget_hit: bool,
+    t_prefill: Duration, t_gen: Duration,    // in its own turns
+    t_pick: f64, t_feed: f64,
+}
+
+struct Serve<'a, W: Write> {
+    eng: &'a Engine,
+    tk: &'a Tokenizer,
+    dspark: Option<Drafter>,
+    depth: usize,
+    user: u32, think: u32, end: u32,
+    cache: Cache,
+    convs: Vec<Conv<'a>>,
+    active: usize,
+    lanes: usize,
+    clock: u64,
+    inbox: Inbox,
+    waiting: VecDeque<Waiting>,
+    jobs: VecDeque<Job>,                     // the next to run first
+    slice: Duration,
+    idle: Duration,
+    nosplit: bool, gpu_path: bool, prof: bool,
+    out: W,
 }
 
 pub fn run(model: &str, ctx: usize, drafter: &str) {
     let eng = Engine::load(model, ctx);
     let dspark = (!drafter.is_empty()).then(|| Drafter::load(&eng.gpu, drafter));
-    let depth: usize = std::env::var("INKSERVE_DSPARK_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
     // taps for the drafter, from each prompt's last 1024 positions (set per request below)
     if dspark.is_some() { eng.taps_on.set(true); }
     let tk = Tokenizer::load(&eng.g);
     // The rings reach their full size (one window per slot) now, so a snapshot always has the live layout.
     eng.reserve(EXT.min(ctx - 1), false);
-    let user = special_id(&tk, eng.n_vocab, "<|message_user|>");
-    let (think, end) = (special_id(&tk, eng.n_vocab, "<|content_thinking|>"), special_id(&tk, eng.n_vocab, "<|end_message|>"));
-    let mut sess = Session::new(&eng, &tk);
-    let mut live: Vec<u32> = Vec::new();     // tokens whose state the engine holds, in order
-    let mut points: Vec<Point> = Vec::new(); // where `live` can be resumed
-    let mut cache = Cache::from_env(&eng, model);
-    // the highest position whose tap (DSpark) was written, and the lowest whose tap is this conversation's
-    let (mut tap_lo, mut tap_hi) = (0usize, 0usize);
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "R ctx={} vocab={} eos={}", eng.max_ctx, eng.n_vocab, tk.eos).unwrap();
-    out.flush().unwrap();
+    let cache = Cache::from_env(&eng, model);
+    // the drafter's state and the disk tier belong to one context
+    let lanes = if dspark.is_some() || eng.has_tier() { 1 } else { env("INKSERVE_LANES").unwrap_or(1).clamp(1, 16) };
+    let mut s = Serve {
+        eng: &eng, tk: &tk, dspark, depth: env("INKSERVE_DSPARK_DEPTH").unwrap_or(3),
+        user: special_id(&tk, eng.n_vocab, "<|message_user|>"), think: special_id(&tk, eng.n_vocab, "<|content_thinking|>"),
+        end: special_id(&tk, eng.n_vocab, "<|end_message|>"), cache,
+        convs: vec![Conv { kv: None, sess: Session::new(&eng, &tk), live: Vec::new(), points: Vec::new(), tap_lo: 0, tap_hi: 0, busy: false, used: 0 }],
+        active: 0, lanes, clock: 0, inbox: Inbox::open(), waiting: VecDeque::new(), jobs: VecDeque::new(),
+        slice: env("INKSERVE_SLICE_MS").map_or(SLICE, |ms| Duration::from_millis(ms as u64)),      // test hook: 0 changes over after every token
+        idle: env("INKSERVE_IDLE_S").map_or(IDLE, |s| Duration::from_secs(s as u64)),       // test hook
+        nosplit: std::env::var("INKSERVE_DEBUG").as_deref() == Ok("nosplit"),
+        // the GPU path covers the default sampling (no top-k / top-p); INKSERVE_CPU_SAMPLE=1 forces the CPU loop
+        gpu_path: !eng.tier_on() && std::env::var("INKSERVE_CPU_SAMPLE").is_err(),
+        prof: std::env::var("INKSERVE_PROF").is_ok(), out: std::io::stdout().lock(),
+    };
+    s.line("", &format!("R ctx={} vocab={} eos={} lanes={lanes}", eng.max_ctx, eng.n_vocab, tk.eos));
+    s.serve();
+}
 
-    loop {
-        let mut line = String::new();
-        if input.read_line(&mut line).unwrap_or(0) == 0 { cache.flush(); return; }      // front end gone
-        let line = line.trim_end();
-        if line.is_empty() || line == "X" { continue; }                    // a stop that arrived after the reply ended
-        let r = match parse_req(line) { Ok(r) => r, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } };
-        let mut body = vec![0u8; r.len];
-        if input.read_exact(&mut body).is_err() { cache.flush(); return; }
-        let toks = if r.mark {
-            match tk.encode_marked(&body) { Ok(t) => t, Err(e) => { writeln!(out, "F {e}").unwrap(); out.flush().unwrap(); continue; } }
-        } else { tk.encode(&String::from_utf8_lossy(&body), true) };
-        if toks.is_empty() || toks.len() + 2 >= eng.max_ctx {
-            writeln!(out, "P prompt={} cached=0 us=0\nE context gen=0 think=0 us=0", toks.len()).unwrap();
-            out.flush().unwrap();
-            continue;
+impl<'a, W: Write> Serve<'a, W> {
+    fn line(&mut self, tag: &str, l: &str) { writeln!(self.out, "{tag}{l}").unwrap(); self.out.flush().unwrap(); }
+
+    fn serve(&mut self) {
+        let mut quiet = Instant::now();      // since when there was nothing to do
+        loop {
+            self.inbox.poll();
+            for (id, e) in std::mem::take(&mut self.inbox.bad) { self.line(&tag(&id), &format!("F {e}")); }
+            while let Some((r, body)) = self.inbox.new.pop_front() { self.receive(r, &body); }
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let w = &self.waiting[i];
+                if self.inbox.cancelled(&w.r.id) {
+                    let w = self.waiting.remove(i).unwrap();
+                    self.line(&tag(&w.r.id), "E cancel gen=0 think=0 us=0");
+                    self.inbox.finished(&w.r.id);
+                } else if let Some(conv) = self.admissible(i) {
+                    let w = self.waiting.remove(i).unwrap();
+                    self.admit(w, conv);
+                } else { i += 1; }
+            }
+            if let Some(mut j) = self.jobs.pop_front() {
+                match self.turn(&mut j) {
+                    Some(reason) => self.finish(j, reason),
+                    None => self.jobs.push_back(j),
+                }
+            } else if self.inbox.eof {
+                self.cache.flush();
+                return;
+            } else if self.convs.len() > 1 {
+                // look at memory now and then
+                if self.inbox.wait(Some(Duration::from_secs(5))) { quiet = Instant::now(); }
+                else if quiet.elapsed() >= self.idle || memory().0 < FREE_IDLE { self.trim(); }
+                continue;
+            } else { self.inbox.wait(None); }
+            quiet = Instant::now();
         }
+    }
 
-        // ---- prefix cache: the live context, or a restore point of it or of a parked conversation, whichever reaches deepest
+    /// Accept a request: tokenize it and let it wait.
+    fn receive(&mut self, r: Req, body: &[u8]) {
+        let t = tag(&r.id);
+        let toks = if r.mark { self.tk.encode_marked(body) } else { Ok(self.tk.encode(&String::from_utf8_lossy(body), true)) };
+        let refused = match &toks {
+            Err(e) => Some(format!("F {e}")),
+            Ok(t) if t.is_empty() || t.len() + 2 >= self.eng.max_ctx => Some(format!("P prompt={} cached=0 us=0", t.len())),
+            _ => None,
+        };
+        let Some(l) = refused else { self.waiting.push_back(Waiting { r, toks: toks.unwrap() }); return };
+        self.line(&t, &l);
+        if l.starts_with('P') { self.line(&t, "E context gen=0 think=0 us=0"); }
+        self.inbox.finished(&r.id);
+    }
+
+    /// Make `i` the context the engine holds. GPU idle.
+    fn activate(&mut self, i: usize) {
+        if i == self.active { return; }
+        let kv = self.convs[i].kv.take().expect("an inactive context has its buffers");
+        self.convs[self.active].kv = Some(self.eng.swap_kv(kv));
+        self.active = i;
+    }
+
+    /// Would continuing with `toks` in this context (or, if they start from a parked conversation that reaches `slot` deep, in its
+    /// buffers) lose a point of the conversation in it? Then it is another conversation, or goes back in this one.
+    fn loses(c: &Conv, toks: &[u32], slot: usize) -> bool {
+        let (n, whole) = c.reach(toks);
+        let keep = if slot > n { 0 } else { n };
+        !(whole && keep == n) && c.points.iter().any(|p| p.n > keep)
+    }
+
+    /// Whether another context for `n` tokens fits comfortably.
+    fn room(&self, n: usize) -> bool {
+        if self.convs.len() >= self.lanes { return false; }
+        let (cs, swa) = self.eng.state_bytes();
+        let (level, total) = memory();
+        let after = level as f64 - (cs + swa + self.eng.full_bytes(n + n / 16)) as f64 / total.max(1) as f64 * 100.0;
+        total == 0 || after >= FREE_NEW as f64
+    }
+
+    /// The lane for a waiting request: the idle context that reaches deepest into it, if that is its conversation; or else a new
+    /// one, if there is room; or else that one, the least recently used first. None: it waits, for a lane or because a running
+    /// prefill is about to compute more of it than is known (that one will leave a point there).
+    fn admissible(&mut self, w: usize) -> Option<Option<usize>> {
+        let toks = &self.waiting[w].toks;
+        let slot = self.cache.find(toks, 0).map_or(0, |f| f.1);
+        let free = |i: &usize| !self.convs[*i].busy;
+        let best = (0..self.convs.len()).filter(free).max_by_key(|&i| (self.convs[i].reach(toks).0, std::cmp::Reverse(self.convs[i].used)));
+        let idle = best.filter(|&i| !Self::loses(&self.convs[i], toks, slot))
+            .or_else(|| (0..self.convs.len()).filter(free).find(|&i| self.convs[i].points.is_empty() && self.convs[i].live.is_empty()));
+        // without the cache, a new context could not share this one's opening
+        let idle = if idle.is_none() && !(self.room(toks.len()) && (self.cache.on() || best.is_none_or(|i| self.convs[i].reach(toks).0 == 0))) {
+            Some(best?)
+        } else { idle };
+        if self.cache.on() && !self.jobs.is_empty() {
+            let known = self.convs.iter().map(|c| if c.busy { best_point(&c.points, &c.live, toks).map_or(0, |p| p.n) } else { c.reach(toks).0 }).max().unwrap_or(0)
+                .max(self.cache.find(toks, 0).map_or(0, |f| f.1)).max(self.cache.disk_reach(toks));
+            for j in self.jobs.iter_mut() {
+                let c = common(&j.toks, toks).min(toks.len() - 2.min(toks.len())).min(j.toks.len() - 2.min(j.toks.len()));
+                if c < known + MIN_SPLIT || j.at + 2 > c { continue; }
+                // the point to wait for: there already, or a new one
+                if let Some(&(d, _)) = j.cuts.iter().rev().find(|x| x.0 <= c) { if d >= known + MIN_SPLIT && c < d + MIN_SPLIT { return None; } }
+                if j.cuts.iter().all(|&(d, _)| c + 2 <= d || d + 2 <= c) {
+                    let k = j.cuts.iter().position(|x| x.0 > c).unwrap_or(j.cuts.len());
+                    j.cuts.insert(k, (c, Kind::Split));
+                    return None;
+                }
+                if j.cuts.iter().any(|&(d, _)| d <= c && d >= known + MIN_SPLIT) { return None; }
+            }
+        }
+        Some(idle)
+    }
+
+    /// Give a request its context: the prefix it can reuse (a live context, or a restore point of it or of a parked conversation,
+    /// whichever reaches deepest), and what is left to prefill.
+    fn admit(&mut self, w: Waiting, lane: Option<usize>) {
         let t0 = Instant::now();
-        let n = toks.len();
-        let whole = !live.is_empty() && n > live.len() && toks.starts_with(&live);
-        let in_live = if whole { live.len() } else { best_point(&points, &live, &toks).map_or(0, |p| p.n) };
+        let Waiting { r, toks } = w;
+        let (eng, tk, n) = (self.eng, self.tk, toks.len());
+        // a point of another context that reaches further than this one and the parked ones: park a copy
+        let idle_reach = lane.map_or(0, |i| self.convs[i].reach(&toks).0);
         // where this prompt parts from what is known: worth a restore point, others may share that opening too
-        let parts = if cache.on() { common(&live, &toks).max(cache.shared(&toks)) } else { 0 };
-        let mut found = cache.find(&toks, in_live);
-        if cache.from_disk(&eng, &toks, found.map_or(in_live, |f| f.1)) { found = cache.find(&toks, in_live); }
-        let taken = found.map(|(i, k)| cache.take(i, k));
+        let parts = if self.cache.on() { self.convs.iter().map(|c| common(&c.live, &toks)).max().unwrap_or(0).max(self.cache.shared(&toks)) } else { 0 };
+        let mut found = self.cache.find(&toks, idle_reach);
+        if self.cache.from_disk(eng, &toks, found.map_or(idle_reach, |f| f.1)) { found = self.cache.find(&toks, idle_reach); }
+        if self.cache.on() {
+            let have = found.map_or(idle_reach, |f| f.1);
+            let other = (0..self.convs.len()).filter(|&i| Some(i) != lane)
+                .filter_map(|i| best_point(&self.convs[i].points, &self.convs[i].live, &toks).map(|p| (p.n, i))).filter(|x| x.0 >= have + MIN_HEAD).max();
+            if let Some((k, i)) = other {
+                self.activate(i);
+                let c = &self.convs[i];
+                let pts: Vec<Point> = c.points.iter().filter(|p| p.n <= k).cloned().collect();
+                self.cache.park(eng, &c.live[..k], &pts);
+                found = self.cache.find(&toks, idle_reach);
+            }
+        }
+        let i = match lane {
+            Some(i) => { self.activate(i); i }
+            None => {
+                let old = eng.swap_kv(eng.new_kv());
+                self.convs[self.active].kv = Some(old);
+                self.active = self.convs.len();
+                self.convs.push(Conv { kv: None, sess: Session::new(eng, tk), live: Vec::new(), points: Vec::new(), tap_lo: 0, tap_hi: 0, busy: false, used: 0 });
+                self.active
+            }
+        };
+        let c = &mut self.convs[i];
+        let (in_live, whole) = c.reach(&toks);
+        let taken = found.map(|(s, k)| self.cache.take(s, k));
         // this request would lose a restore point of the live conversation (it is another one, or goes back): park it
         let keep = if taken.is_some() { 0 } else { in_live };
-        if cache.on() && points.iter().any(|p| p.n > keep) && !whole {
-            if sess.n_past == live.len() {
-                let state = State::capture(&eng, points.iter().max_by_key(|p| p.n).map(|p| &p.state));
-                add_point(&mut points, Point { n: live.len(), kind: Kind::End, state });
+        if self.cache.on() && c.points.iter().any(|p| p.n > keep) && !whole {
+            if c.sess.n_past == c.live.len() {
+                let state = State::capture(eng, c.points.iter().max_by_key(|p| p.n).map(|p| &p.state));
+                add_point(&mut c.points, Point { n: c.live.len(), kind: Kind::End, state });
             }
-            cache.park(&eng, &live, &points);
+            self.cache.park(eng, &c.live, &c.points);
         }
         let (cached, from) = if let Some(l) = taken {
             let k = found.unwrap().1;
-            sess = Session::new(&eng, &tk);
-            points = l.apply(&eng);
-            sess.n_past = k;
-            (tap_lo, tap_hi) = (k, k.saturating_sub(1));        // the tap ring holds another conversation's
+            c.sess = Session::new(eng, tk);
+            c.points = l.apply(eng);
+            c.sess.n_past = k;
+            (c.tap_lo, c.tap_hi) = (k, k.saturating_sub(1));        // the tap ring holds another conversation's
             (k, "slot")
         } else if whole {
             (in_live, "live")
         } else if in_live > 0 {
-            points.iter().find(|p| p.n == in_live).unwrap().state.apply(&eng);
-            sess.n_past = in_live;
+            c.points.iter().find(|p| p.n == in_live).unwrap().state.apply(eng);
+            c.sess.n_past = in_live;
             (in_live, "point")
         } else {
-            sess = Session::new(&eng, &tk);
-            (tap_lo, tap_hi) = (0, 0);
+            c.sess = Session::new(eng, tk);
+            (c.tap_lo, c.tap_hi) = (0, 0);
             (0, "cold")
         };
-        points.retain(|p| p.n <= cached);
-        live.clear();
-        live.extend_from_slice(&toks[..cached]);
+        c.points.retain(|p| p.n <= cached);
+        c.live.clear();
+        c.live.extend_from_slice(&toks[..cached]);
+        c.busy = true;
+        eng.reserve((n + 1).min(eng.max_ctx), true);     // once, not per turn
         eng.clear_bad_logits();
-        eng.tap_from.set(n.saturating_sub(1024));
-        let mut new_head = None;
-        if std::env::var("INKSERVE_DEBUG").as_deref() == Ok("nosplit") {
-            // test hook: the whole uncached prompt as one prefill, no points (the reference for proto_test.py)
-            feed(&eng, &mut sess, &toks[cached..]);
-        } else {
-            // Restore points: two tokens before the end, where the prompt parts from other conversations, and before the first
-            // user message (system prompt and tools, which other conversations share). Prefill results don't depend on where a
-            // prompt is split, so this matches a whole-prompt prefill bit for bit. Pieces are 2 tokens or more: feed() sends a
-            // single one through a decode step, whose rounding differs.
-            let mut cuts: Vec<(usize, Kind)> = Vec::new();
+        // Restore points: two tokens before the end, where the prompt parts from other conversations, and before the first
+        // user message (system prompt and tools, which other conversations share). Prefill results don't depend on where a
+        // prompt is split, so this matches a whole-prompt prefill bit for bit. Pieces are 2 tokens or more: feed() sends a
+        // single one through a decode step, whose rounding differs.
+        let mut cuts: Vec<(usize, Kind)> = Vec::new();
+        if !self.nosplit {           // (test hook: the whole uncached prompt as one prefill, no points: the reference for proto_test.py)
             if n - cached >= 3 { cuts.push((n - 2, Kind::Last)); }
-            if cache.on() {
-                let head = toks.iter().position(|&t| t == user).unwrap_or(0);
+            if self.cache.on() {
+                let head = toks.iter().position(|&t| t == self.user).unwrap_or(0);
                 for (c, kind) in [(parts, Kind::Split), (head, Kind::Head)] {
                     let long = if kind == Kind::Head { c >= MIN_HEAD } else { c >= cached + MIN_SPLIT };
                     if long && c >= cached + 2 && cuts.iter().all(|&(d, _)| c + 2 <= d || d + 2 <= c) && c + 2 <= n { cuts.push((c, kind)); }
                 }
                 cuts.sort_by_key(|c| c.0);
             }
-            let mut at = cached;
-            for (c, kind) in cuts {
-                feed(&eng, &mut sess, &toks[at..c]);
-                let p = Point { n: c, kind, state: State::capture(&eng, points.iter().max_by_key(|p| p.n).map(|p| &p.state)) };
-                if kind == Kind::Head { new_head = Some(p.clone()); }
-                add_point(&mut points, p);
-                at = c;
-            }
-            feed(&eng, &mut sess, &toks[at..]);
         }
-        live.extend_from_slice(&toks[cached..]);
-        tap_hi = tap_hi.max(n - 1);
-        // h: a hash of the last position's logits, so tests can compare prefill paths bit for bit
-        let h = eng.logits().iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
-        writeln!(out, "P prompt={n} cached={cached} us={} h={h:016x} from={from}", t0.elapsed().as_micros()).unwrap();
-        out.flush().unwrap();
+        let pick = Pick { state: r.seed ^ 0x9E37_79B9_7F4A_7C15 };
+        self.jobs.push_front(Job { tag: tag(&r.id), r, conv: i, toks, cached, from, at: cached, cuts: cuts.into(), new_head: None, started: false,
+                                   chain: None, logits: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
+                                   t_prefill: t0.elapsed(), t_gen: Duration::ZERO, t_pick: 0.0, t_feed: 0.0 });
+    }
 
-        // ---- generation, one step at a time (the logits come back to the CPU for sampling and the budget)
+    /// One turn of a request (`j`, not in `jobs` meanwhile). Returns the end reason when it is done.
+    fn turn(&mut self, j: &mut Job) -> Option<&'static str> {
+        self.activate(j.conv);
+        if self.inbox.cancelled(&j.r.id) { return Some("cancel"); }
+        let t0 = Instant::now();
+        if j.at < j.toks.len() {
+            let r = self.prefill_turn(j);
+            j.t_prefill += t0.elapsed();
+            if r.is_some() || j.at < j.toks.len() { return r; }
+            // h: a hash of the last position's logits, so tests can compare prefill paths bit for bit
+            let h = self.eng.logits().iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
+            self.line(&j.tag, &format!("P prompt={} cached={} us={} h={h:016x} from={}", j.toks.len(), j.cached, j.t_prefill.as_micros(), j.from));
+        }
         let t1 = Instant::now();
-        eng.release_batch();
-        let mut pick = Pick { state: r.seed ^ 0x9E37_79B9_7F4A_7C15 };
-        let (mut gen, mut think_n, mut thinking, mut budget_hit) = (0usize, 0usize, false, false);
-        // the GPU path covers the default sampling (no top-k / top-p); INKSERVE_CPU_SAMPLE=1 forces the CPU loop
-        let gpu = r.top_k == 0 && r.top_p >= 1.0 && !eng.tier_on() && std::env::var("INKSERVE_CPU_SAMPLE").is_err();
-        let prof = std::env::var("INKSERVE_PROF").is_ok();
-        let (mut t_pick, mut t_feed) = (0f64, 0f64);
-        let reason = if eng.bad_logits() { "error" } else if let (true, Some(d)) = (gpu, dspark.as_ref()) {
+        let r = self.gen_turn(j);
+        j.t_gen += t1.elapsed();
+        r
+    }
+
+    /// Prefill: everything, or QUANTUM tokens if others run.
+    fn prefill_turn(&mut self, j: &mut Job) -> Option<&'static str> {
+        let (eng, alone) = (self.eng, self.jobs.is_empty());
+        let c = &mut self.convs[j.conv];
+        let mut left = if alone { usize::MAX } else { QUANTUM };
+        eng.tap_from.set(j.toks.len().saturating_sub(1024));
+        while j.at < j.toks.len() && left > 0 {
+            let to = j.cuts.front().map_or(j.toks.len(), |c| c.0);
+            let want = if to - j.at <= left.saturating_add(1) { to - j.at } else { left.max(2) };      // never leaves one token
+            let piece = &j.toks[j.at..j.at + want];
+            let (inbox, lanes) = (&mut self.inbox, self.lanes);
+            let fed = if want == 1 || self.nosplit { feed(eng, &mut c.sess, piece); want } else {
+                c.sess.prefill_until(piece, &mut || inbox.cancelled(&j.r.id) || (lanes > 1 && !inbox.new.is_empty()))
+            };
+            c.live.extend_from_slice(&piece[..fed]);
+            j.at += fed;
+            left = left.saturating_sub(fed);
+            c.tap_hi = c.tap_hi.max(j.at - 1);
+            if eng.bad_logits() { return Some("error"); }
+            if j.cuts.front().is_some_and(|c| c.0 == j.at) {
+                let (n, kind) = j.cuts.pop_front().unwrap();
+                let p = Point { n, kind, state: State::capture(eng, c.points.iter().max_by_key(|p| p.n).map(|p| &p.state)) };
+                if kind == Kind::Head { j.new_head = Some(p.clone()); }
+                add_point(&mut c.points, p);
+            }
+            if inbox.cancelled(&j.r.id) { return Some("cancel"); }
+            if lanes > 1 && !inbox.new.is_empty() { break; }
+        }
+        None
+    }
+
+    /// Generation: to the end, or for a slice if others run, or until a request arrives.
+    fn gen_turn(&mut self, j: &mut Job) -> Option<&'static str> {
+        let (eng, tk, think, end) = (self.eng, self.tk, self.think, self.end);
+        if !j.started {
+            j.started = true;
+            // the working memory of prefills, unless another needs it soon
+            if self.jobs.iter().all(|o| o.at == o.toks.len()) { eng.release_batch(); }
+            if eng.bad_logits() { return Some("error"); }
+        }
+        let gpu = self.gpu_path && j.r.top_k == 0 && j.r.top_p >= 1.0;
+        let c = &mut self.convs[j.conv];
+        let (inbox, out) = (std::cell::RefCell::new(&mut self.inbox), &mut self.out);
+        let id = j.r.id.clone();
+        let (lanes, others, slice, t0) = (self.lanes, !self.jobs.is_empty(), self.slice, Instant::now());
+        let mut stop = || inbox.borrow_mut().cancelled(&id);
+        let mut yields = || lanes > 1 && ((others && t0.elapsed() >= slice) || !inbox.borrow().new.is_empty());
+        if let (true, Some(d)) = (gpu, self.dspark.as_ref()) {
             eng.ensure_batch(VERIFY_BATCH);      // the verify pass runs in the batch arena
-            gen_dspark(&eng, d, depth, tap_lo, tap_hi, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
-        } else if gpu {
-            gen_chained(&eng, &mut sess, &mut live, &r, &tk, think, end, &mut input, &mut out, &mut gen, &mut think_n)
-        } else { loop {
-            if gen >= r.max || sess.n_past + 2 >= eng.max_ctx { break "length"; }
-            if eng.bad_logits() || eng.logits().iter().any(|x| !x.is_finite()) { break "error"; }
-            let tok = if thinking && r.budget > 0 && think_n >= r.budget {
-                budget_hit = true;
+            return Some(gen_dspark(eng, d, self.depth, c.tap_lo, c.tap_hi, &mut c.sess, &mut c.live, &j.r, tk, think, end, &mut stop, out, &j.tag, &mut j.gen, &mut j.think_n));
+        }
+        if gpu { return gen_chained(eng, c, j, tk, think, end, out, &mut stop, &mut yields); }
+        // one step at a time: the logits come back to the CPU for sampling and the budget
+        let r = &j.r;
+        loop {
+            if j.gen >= r.max || c.sess.n_past + 2 >= eng.max_ctx { return Some("length"); }
+            let saved = j.logits.take();
+            let lg = saved.as_deref().unwrap_or_else(|| eng.logits());
+            if eng.bad_logits() || lg.iter().any(|x| !x.is_finite()) { return Some("error"); }
+            let tok = if j.thinking && r.budget > 0 && j.think_n >= r.budget {
+                j.budget_hit = true;
                 end
             } else {
                 let tp = Instant::now();
-                let t = pick.pick(eng.logits(), eng.softcap, &r, if budget_hit { Some(think) } else { None });
-                t_pick += tp.elapsed().as_secs_f64();
+                let t = j.pick.pick(lg, eng.softcap, r, if j.budget_hit { Some(think) } else { None });
+                j.t_pick += tp.elapsed().as_secs_f64();
                 t
             };
-            if tok == tk.eos { break "stop"; }
-            writeln!(out, "T {tok} {} {}", if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
+            if tok == tk.eos { return Some("stop"); }
+            writeln!(out, "{}T {tok} {} {}", j.tag, if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
             out.flush().unwrap();
-            gen += 1;
-            if tok == think { thinking = true; } else if tok == end { thinking = false; } else if thinking { think_n += 1; }
+            j.gen += 1;
+            if tok == think { j.thinking = true; } else if tok == end { j.thinking = false; } else if j.thinking { j.think_n += 1; }
             let tf = Instant::now();
-            feed(&eng, &mut sess, &[tok]);
-            t_feed += tf.elapsed().as_secs_f64();
-            live.push(tok);
-            if cancelled(&mut input) { break "cancel"; }
-        } };
-        tap_hi = tap_hi.max(sess.n_past.saturating_sub(1));
+            feed(eng, &mut c.sess, &[tok]);
+            j.t_feed += tf.elapsed().as_secs_f64();
+            c.live.push(tok);
+            if stop() { return Some("cancel"); }
+            if yields() { j.logits = Some(eng.logits().to_vec()); return None; }
+        }
+    }
+
+    fn finish(&mut self, j: Job, reason: &'static str) {
+        let eng = self.eng;
+        self.clock += 1;
+        let c = &mut self.convs[j.conv];
+        c.tap_hi = c.tap_hi.max(c.sess.n_past.saturating_sub(1));
+        c.busy = false;
+        c.used = self.clock;
         // also when the step after the last token failed: the reply is fine, the state it left is not
         let lost = crate::metal::gpu_failed();
         if reason == "error" || eng.bad_logits() {
             // the K/V cache, the conv state and the snapshot may hold the NaNs: the next request starts from nothing
             eng.scrub();
-            sess = Session::new(&eng, &tk);
-            live.clear();
-            points.clear();
-            (tap_lo, tap_hi) = (0, 0);
+            c.sess = Session::new(eng, self.tk);
+            c.live.clear();
+            c.points.clear();
+            (c.tap_lo, c.tap_hi) = (0, 0);
         }
-        if prof && gen > 0 {
-            eprintln!("[serve prof] ctx={} gen={gen} pick={:.3}ms feed={:.3}ms per token, total {:.3}ms", sess.n_past, t_pick * 1e3 / gen as f64,
-                      t_feed * 1e3 / gen as f64, t1.elapsed().as_secs_f64() * 1e3 / gen as f64);
+        let dirty = c.points.is_empty();
+        if self.prof && j.gen > 0 {
+            let g = j.gen as f64;
+            eprintln!("[serve prof] ctx={} gen={} pick={:.3}ms feed={:.3}ms per token, total {:.3}ms", c.sess.n_past, j.gen, j.t_pick * 1e3 / g,
+                      j.t_feed * 1e3 / g, j.t_gen.as_secs_f64() * 1e3 / g);
         }
-        writeln!(out, "E {reason} gen={gen} think={think_n} us={}", t1.elapsed().as_micros()).unwrap();
-        out.flush().unwrap();
+        self.line(&j.tag, &format!("E {reason} gen={} think={} us={}", j.gen, j.think_n, j.t_gen.as_micros()));
+        self.inbox.finished(&j.r.id);
         if lost && !eng.gpu_works() {
             eprintln!("[serve] the GPU refuses this process's work: exiting, for a restart");
-            cache.flush();
+            self.cache.flush();
             std::process::exit(1);
         }
+        eng.clear_bad_logits();      // the failure, if any, was this context's: the others run on
+        if self.jobs.is_empty() { eng.release_batch(); }     // a request cancelled in its prefill
         // a new system prompt: save it as a cartridge, now that the reply is out
-        if let Some(p) = new_head.filter(|p| p.n >= MIN_DISK && !points.is_empty()) { cache.to_disk(&eng, &toks, &p); }
+        if let Some(p) = j.new_head.filter(|p| p.n >= MIN_DISK && !dirty) { self.cache.to_disk(eng, &j.toks, &p); }
     }
+
+    /// Nothing to do for a while, or memory is short: keep only the context used last, and park the others.
+    fn trim(&mut self) {
+        let last = (0..self.convs.len()).max_by_key(|&i| self.convs[i].used).unwrap();
+        for i in 0..self.convs.len() {
+            if i == last || !self.cache.on() || self.convs[i].points.is_empty() { continue; }
+            self.activate(i);
+            let c = &mut self.convs[i];
+            if c.sess.n_past == c.live.len() {
+                let state = State::capture(self.eng, c.points.iter().max_by_key(|p| p.n).map(|p| &p.state));
+                add_point(&mut c.points, Point { n: c.live.len(), kind: Kind::End, state });
+            }
+            self.cache.park(self.eng, &c.live, &c.points);
+        }
+        self.activate(last);
+        let c = self.convs.swap_remove(last);
+        self.convs = vec![c];
+        self.active = 0;
+    }
+}
+
+fn tag(id: &str) -> String { if id.is_empty() { String::new() } else { format!("@{id} ") } }
+
+/// how much of the Mac's memory is free or can be reclaimed at once, in percent, and its size in bytes (0: unknown)
+fn memory() -> (usize, usize) {
+    if let Some(v) = std::env::var("INKSERVE_FREE").ok().and_then(|v| v.parse().ok()) { return (v, 1 << 37); }        // test hook
+    fn ask<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+        let (mut v, mut len) = (T::default(), std::mem::size_of::<T>());
+        let r = unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut T as *mut _, &mut len, std::ptr::null_mut(), 0) };
+        (r == 0 && len == std::mem::size_of::<T>()).then_some(v)
+    }
+    match (ask::<i32>(c"kern.memorystatus_level"), ask::<u64>(c"hw.memsize")) { (Some(l), Some(t)) => (l.max(0) as usize, t as usize), _ => (100, 0) }
 }

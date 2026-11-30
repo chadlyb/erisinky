@@ -10,7 +10,7 @@ Server work. Engine work (kernels, weights, DSpark) is in the repository's [TODO
 
 ## Later
 
-- **Throughput mode** (DSPARK.md → Serving modes): several conversations decoding at once. Parked conversations already keep the GPU busy while agents wait on tools; what's left is batching and interleaving (IDEAS.md → Serving).
+- **Throughput mode** (DSPARK.md → Serving modes): several conversations decoding at once. Lanes and parked conversations already keep the GPU busy while agents wait on tools; what's left is batching (IDEAS.md → Serving).
 - Prefix match on tokens that differ only by retokenization: the live path needs the client's re-render to tokenize exactly as generated. It falls back to a restore point otherwise.
 - Top-k / top-p on the GPU, so those requests chain too (today they take the CPU path).
 

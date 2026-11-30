@@ -15,19 +15,58 @@ import (
 	"time"
 )
 
-// Engine drives one `inkling serve` process over its stdin and stdout (protocol: src/serve.rs at the repository root). It runs one
-// request at a time; callers queue on its lock.
+// Engine drives one `inkling serve` process over its stdin and stdout (protocol: src/serve.rs at the repository root). It runs
+// up to Lanes requests, interleaved; more callers queue, first come first served.
 type Engine struct {
 	Ctx   int // context length in tokens
 	Vocab int
+	Lanes int // requests it runs at a time
 
-	lock chan struct{} // a one-slot semaphore, so waiting callers can give up when their context ends
-	in   io.WriteCloser
-	out  *bufio.Reader
-	cmd  *exec.Cmd
-	dead chan struct{} // closed when the process exits
-	err  error         // why it exited
-	mu   sync.Mutex
+	slots chan struct{} // a semaphore of Lanes slots, so waiting callers can give up when their context ends
+	in    io.WriteCloser
+	inMu  sync.Mutex // a request and its prompt are written together
+	out   *bufio.Reader
+	cmd   *exec.Cmd
+	dead  chan struct{} // closed when the process exits
+	mu    sync.Mutex    // guards err, calls and next
+	err   error         // why it exited
+	calls map[string]*call
+	next  int
+}
+
+// call is a running request: the engine's lines for it. The queue has no limit, so a slow client holds up only its own reply.
+type call struct {
+	mu    sync.Mutex
+	lines []string
+	ready chan struct{} // holds one value while lines may be non-empty
+	end   bool          // no more lines will come: the engine is gone
+}
+
+func (c *call) push(line string, end bool) {
+	c.mu.Lock()
+	if line != "" {
+		c.lines = append(c.lines, line)
+	}
+	c.end = c.end || end
+	c.mu.Unlock()
+	select {
+	case c.ready <- struct{}{}:
+	default:
+	}
+}
+
+// pop waits for the next lines. It returns none when the engine is gone.
+func (c *call) pop() []string {
+	for {
+		c.mu.Lock()
+		l, end := c.lines, c.end
+		c.lines = nil
+		c.mu.Unlock()
+		if len(l) > 0 || end {
+			return l
+		}
+		<-c.ready
+	}
 }
 
 // GenParams are the per-request generation settings.
@@ -75,7 +114,7 @@ func StartEngine(bin, model, drafter string, ctx int, env []string, stderr io.Wr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start engine: %w", err)
 	}
-	e := &Engine{lock: make(chan struct{}, 1), in: in, out: bufio.NewReaderSize(outPipe, 1<<16), cmd: cmd, dead: make(chan struct{})}
+	e := &Engine{calls: map[string]*call{}, in: in, out: bufio.NewReaderSize(outPipe, 1<<16), cmd: cmd, dead: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		e.mu.Lock()
@@ -94,7 +133,44 @@ func StartEngine(bin, model, drafter string, ctx int, env []string, stderr io.Wr
 	kv := fields(f[1:])
 	e.Ctx, _ = strconv.Atoi(kv["ctx"])
 	e.Vocab, _ = strconv.Atoi(kv["vocab"])
+	e.Lanes, _ = strconv.Atoi(kv["lanes"])
+	e.Lanes = max(e.Lanes, 1)
+	e.slots = make(chan struct{}, e.Lanes)
+	go e.read()
 	return e, nil
+}
+
+// read hands the engine's lines to the calls they belong to, until it exits.
+func (e *Engine) read() {
+	for {
+		line, err := e.out.ReadString('\n')
+		if err != nil {
+			break
+		}
+		id, rest, ok := strings.Cut(strings.TrimRight(line, "\n"), " ")
+		if !ok || !strings.HasPrefix(id, "@") {
+			continue
+		}
+		e.mu.Lock()
+		c := e.calls[id[1:]]
+		e.mu.Unlock()
+		if c != nil { // else its caller gave up
+			c.push(rest, false)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.calls {
+		c.push("", true)
+	}
+	e.calls = nil // later calls fail on the write or here
+}
+
+func (e *Engine) write(s string) error {
+	e.inMu.Lock()
+	defer e.inMu.Unlock()
+	_, err := io.WriteString(e.in, s)
+	return err
 }
 
 // Dead is closed when the engine process exits.
@@ -116,50 +192,64 @@ func (e *Engine) Close() error {
 // aborts it. If ctx ends (the client went away) the generation stops.
 func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPrefill func(GenResult), onToken func(special bool, b []byte) error) (GenResult, error) {
 	select {
-	case e.lock <- struct{}{}:
+	case e.slots <- struct{}{}:
 	case <-ctx.Done():
 		return GenResult{}, ctx.Err()
 	case <-e.dead:
 		return GenResult{}, e.deadErr()
 	}
-	defer func() { <-e.lock }()
+	defer func() { <-e.slots }()
 
-	req := fmt.Sprintf("G max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d mark=1 len=%d\n",
-		p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, p.Seed, p.Budget, len(prompt))
-	if _, err := io.WriteString(e.in, req+prompt); err != nil {
+	c := &call{ready: make(chan struct{}, 1)}
+	e.mu.Lock()
+	if e.calls == nil {
+		e.mu.Unlock()
+		return GenResult{}, e.deadErr()
+	}
+	e.next++
+	id := strconv.Itoa(e.next)
+	e.calls[id] = c
+	e.mu.Unlock()
+	done := false
+	var once sync.Once
+	cancel := func() { once.Do(func() { _ = e.write("X " + id + "\n") }) }
+	defer func() {
+		if !done {
+			cancel() // it may still run
+		}
+		e.mu.Lock()
+		delete(e.calls, id)
+		e.mu.Unlock()
+	}()
+	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d mark=1 len=%d\n",
+		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, p.Seed, p.Budget, len(prompt)) + prompt); err != nil {
 		return GenResult{}, e.deadErr()
 	}
 
 	var res GenResult
-	cancelled := false
-	cancel := func() {
-		if !cancelled {
-			cancelled = true
-			_, _ = io.WriteString(e.in, "X\n")
-		}
-	}
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
 		select {
 		case <-ctx.Done():
-			e.mu.Lock()
 			cancel()
-			e.mu.Unlock()
 		case <-stopWatch:
 		}
 	}()
 	var cbErr error
+	var lines []string
 	for {
-		line, err := e.out.ReadString('\n')
-		if err != nil {
-			return res, e.deadErr()
+		if len(lines) == 0 {
+			if lines = c.pop(); len(lines) == 0 {
+				return res, e.deadErr()
+			}
 		}
-		line = strings.TrimRight(line, "\n")
-		if line == "" {
+		line := lines[0]
+		lines = lines[1:]
+		f := strings.Fields(line)
+		if len(f) == 0 {
 			continue
 		}
-		f := strings.Fields(line)
 		switch f[0] {
 		case "P":
 			kv := fields(f[1:])
@@ -180,11 +270,13 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			}
 			if err := onToken(f[2] == "s", b); err != nil {
 				cbErr = err
-				e.mu.Lock()
 				cancel()
-				e.mu.Unlock()
 			}
 		case "E":
+			done = true
+			if len(f) < 2 {
+				return res, fmt.Errorf("engine: unexpected line %q", line)
+			}
 			res.Reason = f[1]
 			kv := fields(f[2:])
 			res.GenTokens, _ = strconv.Atoi(kv["gen"])
@@ -206,6 +298,7 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			}
 			return res, nil
 		case "F":
+			done = true
 			return res, fmt.Errorf("engine rejected the request: %s", strings.TrimPrefix(line, "F "))
 		default:
 			return res, fmt.Errorf("engine: unexpected line %q", line)
