@@ -14,7 +14,7 @@ Numbers marked *ours* were measured here (M5 Max, 2026-11-29, `native-q8rest-o6`
 | chrispatil | [inkling-2-mini-metal-kernel-tuning](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning) (Strata, M3 Max) | README |
 | inky-lambda | [antstanley/inky-lambda](https://github.com/antstanley/inky-lambda) (CUDA) | docs |
 | inkling-server | [kjaanson/inkling-server](https://github.com/kjaanson/inkling-server) (M1 Pro) | docs |
-| inkspren | [orual/inkspren](https://github.com/orual/inkspren) (ROCm) | docs, result files |
+| inkspren | [orual/inkspren](https://github.com/orual/inkspren) (ROCm; its Metal part is close to upstream erisinky) | docs, result files; again at `f087529` (2026-11-30): new commits, docs, loop-escape code, AIME results |
 | loopcd-ots | [tchayintr/apple-loopcd-off-the-shelf](https://github.com/tchayintr/apple-loopcd-off-the-shelf), [paper](https://arxiv.org/abs/2610.02185) | README. No license file: don't copy its code |
 
 Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [jasikpark/erisinky](https://github.com/jasikpark/erisinky) (beyond its pull request 4).
@@ -67,8 +67,12 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
 ## Quality
 
-- **Loop escape** (inkspren): detects repetition in 64 expert channels and briefly silences 16 attention heads. 6 of 9 selected hard problems against 4 without, at the same 16K limit; no measurable speed cost. A small set, picked for being hard. Worth a look if agents get stuck in loops.
-- **LoopCD** (paper; in inky `--loopcd`, off by default; on by default in inkspren as LoopCD-Hidden). loopcd-ots found no significant change even on Ouro, a model trained to loop (−0.3 and +0.5 points). No accuracy result on Inkling found. Costs ~15% decode in inky-lambda (119.6 to 101.8 tok/s). Needs an accuracy test first.
+- **Loop escape** (inkspren; GPL-3, as here). Two detectors, one action: 16 attention heads (layers 15–17 and 20–23) are zeroed for about 16 tokens. One watches 64 expert channels, the other (`CycleEscape`, new) compares the last 512 output tokens on the CPU and fires only on exact repeats (6 of a period up to 8 tokens, 4 up to 32, 3 up to 128).
+  - *Their evidence:* 6 of 9 selected hard problems against 4 without. With the second detector, AIME 2026 went from 26 to 29 of 30 and 23% fewer tokens (their result files, read here; one run, one seed, IQ3 weights): 25 of the 26 earlier solves unchanged to the token. But the token cap doubled (65K to 131K) and one of the three rescues needed 95K tokens, and that problem's loop was one of those the detector was built on. So two clean rescues.
+  - *Ours:* in four runs' logs (2026-11-22/23), 32 of 794 requests hit the 8,192-token thinking budget, and 21% of all generated tokens were in those replies' thinking. Whether they were loops isn't known: no text is logged.
+  - *First step:* run only the exact-repeat detector (no GPU work) over long thinking and count. If it fires often, the cheap action is ending the thinking there, as the budget does; zeroing the heads is the larger one.
+  - Their Metal sensor kernel adds the excess without the (1 − decay) factor the ROCm one has, so it would trip about 10 times as easily: copy the ROCm formula.
+- **LoopCD** (paper; in inky `--loopcd`, off by default; on by default in inkspren as LoopCD-Hidden). loopcd-ots found no significant change even on Ouro, a model trained to loop (−0.3 and +0.5 points). inkspren's own runs (greedy, 16K limit): LoopCD-Hidden 26 of 30 on AIME 2024 against 27 without, 2 of 10 on new problems against 4. A small set, no sign of a gain. Costs ~15% decode in inky-lambda (119.6 to 101.8 tok/s). Needs an accuracy test first.
 - **Check long context against llama.cpp:** logits beyond ~16K, see TODO.
 
 ## Safety and tests
