@@ -1041,9 +1041,13 @@ impl Engine {
     pub fn has_tier(&self) -> bool { self.tier.is_some() }
     pub fn gpu_name(&self) -> String { self.gpu.dev.name().to_string() }
     /// sizes of snapshot()'s two parts
-    pub fn state_bytes(&self) -> (usize, usize) { (self.cs.borrow().length(), self.kv_swa.borrow().length()) }
+    pub fn state_bytes(&self) -> (usize, usize) { (self.cs.borrow().length() + self.draft_state(), self.kv_swa.borrow().length()) }
+    /// bytes of the drafter's windows, which are saved behind the conv state (0 without a drafter)
+    fn draft_state(&self) -> usize { if self.draft.borrow().is_some() { self.draft_windows().1 } else { 0 } }
     /// (slot, K|V, group) row blocks of the full-attention cache
-    fn full_blocks(&self) -> usize { self.slot_kind.iter().filter(|k| !k.0).count() * 2 * NKV }
+    fn kv_blocks(&self) -> usize { self.slot_kind.iter().filter(|k| !k.0).count() * 2 * NKV }
+    /// with the drafter's global layer, whose rows are the same size
+    fn full_blocks(&self) -> usize { self.kv_blocks() + if self.draft.borrow().is_some() { 2 * NKV } else { 0 } }
     /// bytes of the full-attention K/V rows of `n` positions
     pub fn full_bytes(&self, n: usize) -> usize { self.full_blocks() * n * HD * self.kvb }
     /// row blocks of the full-attention cache, and the bytes of one position's row in a block
@@ -1054,33 +1058,53 @@ impl Engine {
         assert!(n <= cap && self.tier.is_none());
         let kv = self.kv_full.borrow();
         let src = kv.contents().as_ptr() as *const u8;
-        f(&|b| { assert!(b < self.full_blocks()); unsafe { src.add(b * cap * row) } })
+        let draft = self.draft.borrow();
+        f(&|b| {
+            if b < self.kv_blocks() { return unsafe { src.add(b * cap * row) }; }
+            let (p, room) = draft.as_ref().expect("a block of the cache").1.block(b - self.kv_blocks());
+            assert!(n <= room);
+            p
+        })
     }
     /// Make room for `n` rows, then let `f` write them: f gets each (block, first row, bytes) writer. GPU idle, no disk tier.
     pub fn write_full(&self, n: usize, f: impl FnOnce(&dyn Fn(usize, usize, &[u8]))) {
         assert!(self.tier.is_none());
         self.reserve(n + 1, true);
+        let draft = self.draft.borrow();
+        if let Some((_, c)) = &*draft { c.reserve(self, n + 1); }
         let (cap, row) = (self.full_cap.get(), HD * self.kvb);
         let kv = self.kv_full.borrow();
         let dst = kv.contents().as_ptr() as *mut u8;
         f(&|b, r, data| {
-            assert!(b < self.full_blocks() && r * row + data.len() <= cap * row);
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst.add((b * cap + r) * row), data.len()); }
+            let (to, room) = if b < self.kv_blocks() { (unsafe { dst.add(b * cap * row) }, cap) } else { draft.as_ref().expect("a block of the cache").1.block(b - self.kv_blocks()) };
+            assert!(r * row + data.len() <= room * row);
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), to.add(r * row), data.len()); }
         });
     }
     /// The convolution state and the sliding-window rings, in place. GPU idle; not held across a step.
     pub fn read_state<R>(&self, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
         let kv = self.kv_swa.borrow();
         let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) };
-        f(g(&self.cs.borrow()), g(&kv))
+        if self.draft_state() == 0 { return f(g(&self.cs.borrow()), g(&kv)); }
+        let (p, len) = self.draft_windows();
+        let mut cs = g(&self.cs.borrow()).to_vec();
+        cs.extend_from_slice(unsafe { std::slice::from_raw_parts(p, len) });
+        f(&cs, g(&kv))
     }
     /// Overwrite them, piece by piece: f gets a writer (rings?, offset, bytes). GPU idle.
     pub fn write_state(&self, f: impl FnOnce(&dyn Fn(bool, usize, &[u8]))) {
         let (kv, cs) = (self.kv_swa.borrow(), self.cs.borrow());
         f(&|swa, off, data| {
             let b: &Buf = if swa { &kv } else { &cs };
-            assert!(off + data.len() <= b.length());
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (b.contents().as_ptr() as *mut u8).add(off), data.len()); }
+            let put = |to: *mut u8, d: &[u8]| unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), to, d.len()) };
+            // what lies behind the conv state is the drafter's
+            let (here, rest) = data.split_at(data.len().min(b.length().saturating_sub(off)));
+            if !here.is_empty() { put(unsafe { (b.contents().as_ptr() as *mut u8).add(off) }, here); }
+            if !rest.is_empty() {
+                let at = off + here.len() - b.length();
+                assert!(!swa && at + rest.len() <= self.draft_state());
+                put(unsafe { self.draft_windows().0.add(at) }, rest);
+            }
         });
     }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received

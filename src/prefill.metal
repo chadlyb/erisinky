@@ -2020,8 +2020,8 @@ kernel void k_dqk(device const uchar * W [[buffer(0)]], device float * A [[buffe
     p[tid] = v;
 }
 
-struct DAttnGArgs { uint q_off, kb_off, vb_off, n, out_off, lo, pad0, pad1; };
-// the global layer's context: k_dctx_fin into plain buffers indexed by position
+struct DAttnGArgs { uint q_off, kb_off, vb_off, n, out_off, lo, cap, pad1; };
+// the global layer's context: k_dctx_fin into plain buffers, [8 heads][positions][128]
 kernel void k_dctx_fing(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant DFinArgs & a [[buffer(5)]],
                         device half * GK [[buffer(8)]], device half * GV [[buffer(9)]],
                         uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -2031,8 +2031,9 @@ kernel void k_dctx_fing(device const uchar * W [[buffer(0)]], device float * A [
     float k = A[a.kc_off + r * (DKV_HEADS * 128) + h * 128 + tid];
     k = drms128(k, sh, sg, lane, a.eps) * ((device const float *) (W + a.knorm_off))[tid];
     k = drope(k, hv, tid, float(pos));
-    GK[((ulong) pos * DKV_HEADS + h) * 128 + tid] = half(k);
-    GV[((ulong) pos * DKV_HEADS + h) * 128 + tid] = half(A[a.vc_off + r * (DKV_HEADS * 128) + h * 128 + tid]);
+    const ulong at = ((ulong) h * a.pad0 + pos) * 128 + tid;        // pad0: the positions a head has room for
+    GK[at] = half(k);
+    GV[at] = half(A[a.vc_off + r * (DKV_HEADS * 128) + h * 128 + tid]);
 }
 // block attention over the context positions [lo, n) and the 8 block keys, all 8 rows together; partials for k_dattngc.
 // grid (24, 32), 64 threads (2 simdgroups = 2 partials).
@@ -2050,7 +2051,7 @@ kernel void k_dattng(device const float * A [[buffer(2)]], constant DAttnGArgs &
     for (uint j = sp; j < nc + 8; j += 64) {
         float4 k, v;
         if (j < nc) {
-            const ulong at = ((ulong) (a.lo + j) * DKV_HEADS + g) * 128 + lane * 4;
+            const ulong at = ((ulong) g * a.cap + a.lo + j) * 128 + lane * 4;
             k = float4(*(device const half4 *) (GK + at)); v = float4(*(device const half4 *) (GV + at));
         } else {
             const uint at = (j - nc) * (DKV_HEADS * 128) + g * 128 + lane * 4;

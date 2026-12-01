@@ -1,6 +1,6 @@
 //! `inkling serve`: a long-lived engine for a front end (inkserve) that talks to it over stdin and stdout.
 //!
-//! Up to `lanes` requests run interleaved, each in its own context (INKSERVE_LANES, default 1; always 1 with DSpark or
+//! Up to `lanes` requests run interleaved, each in its own context (INKSERVE_LANES, default 1; always 1 with
 //! --kv-disk). Others wait. The protocol is line-based:
 //!
 //! front end -> engine
@@ -49,7 +49,7 @@
 //! speculatively instead (`gen_dspark`): the drafter proposes DEPTH tokens, one verify pass checks them, and standard
 //! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 7).
 
-use crate::engine::{DraftCtx, Drafter, Engine, KvBufs, SampArgs, EXT, TAPR, VERIFY_BATCH};
+use crate::engine::{DraftCtx, Drafter, Engine, KvBufs, SampArgs, EXT, VERIFY_BATCH};
 use std::rc::Rc;
 use crate::prefix::{add_point, best_point, common, Cache, Kind, Point, State};
 use crate::session::Session;
@@ -666,21 +666,6 @@ impl<'a, W: Write> Serve<'a, W> {
         *self.eng.draft.borrow_mut() = Some((d.clone(), b.clone()));
     }
 
-    /// Show the drafter the tokens the active context was fed since it last looked (GPU idle).
-    fn draft_sync(&self) {
-        let c = &self.convs[self.active];
-        let (Some(d), Some(x)) = (&self.dspark, &c.draft) else { return };
-        let (n, q) = (x.n.get().min(c.sess.n_past), c.sess.n_past);
-        let from = n.max(q.saturating_sub(TAPR));        // all the tap ring holds
-        if from >= q { return; }
-        x.reserve(self.eng, q);
-        self.eng.draft_local.set(q.saturating_sub(1023));
-        let cb = self.eng.gpu.cmd();
-        self.eng.encode_draft_commit(d, x, &cb, from, q - from);
-        cb.commit();
-        cb.waitUntilCompleted();
-    }
-
     /// Would continuing with `toks` in this context (or, if they start from a parked conversation that reaches `slot` deep, in its
     /// buffers) lose a point of the conversation in it? Then it is another conversation, or goes back in this one.
     fn loses(c: &Conv, toks: &[u32], slot: usize) -> bool {
@@ -694,7 +679,7 @@ impl<'a, W: Write> Serve<'a, W> {
         if self.convs.len() >= self.lanes { return false; }
         let (cs, swa) = self.eng.state_bytes();
         let (level, total) = memory();
-        let after = level as f64 - (cs + swa + self.eng.full_bytes(n + n / 16) + self.dspark.as_ref().map_or(0, |_| (n + n / 16) * DraftCtx::ROW)) as f64 / total.max(1) as f64 * 100.0;
+        let after = level as f64 - (cs + swa + self.eng.full_bytes(n + n / 16)) as f64 / total.max(1) as f64 * 100.0;
         total == 0 || after >= FREE_NEW as f64
     }
 
@@ -791,13 +776,14 @@ impl<'a, W: Write> Serve<'a, W> {
             c.sess = Session::new(eng, tk);
             c.points = l.apply(eng);
             c.sess.n_past = k;
-            if let Some(x) = &c.draft { eng.draft_reset(x, k); }        // the drafter has not seen it
+            if let Some(x) = &c.draft { x.lo.set(0); x.at(k); }
             (k, "slot")
         } else if whole {
             (in_live, "live")
         } else if in_live > 0 {
             c.points.iter().find(|p| p.n == in_live).unwrap().state.apply(eng);
             c.sess.n_past = in_live;
+            if let Some(x) = &c.draft { x.at(in_live); }
             (in_live, "point")
         } else {
             c.sess = Session::new(eng, tk);
@@ -838,7 +824,7 @@ impl<'a, W: Write> Serve<'a, W> {
     fn turn(&mut self, j: &mut Job) -> Option<&'static str> {
         self.activate(j.conv);
         let end = self.run_turn(j);
-        self.draft_sync();
+        self.eng.draft_catch_up(self.convs[j.conv].sess.n_past);
         end
     }
 
@@ -864,9 +850,9 @@ impl<'a, W: Write> Serve<'a, W> {
         let (eng, alone) = (self.eng, self.jobs.is_empty());
         let c = &mut self.convs[j.conv];
         let mut left = if alone { usize::MAX } else { QUANTUM };
-        eng.draft_local.set(j.toks.len().saturating_sub(1023));
         while j.at < j.toks.len() && left > 0 {
             let to = j.cuts.front().map_or(j.toks.len(), |c| c.0);
+            eng.draft_local.set(to.saturating_sub(1023));        // the drafter's windows where a point may be taken
             let want = if to - j.at <= left.saturating_add(1) { to - j.at } else { left.max(2) };      // never leaves one token
             let piece = &j.toks[j.at..j.at + want];
             let (inbox, lanes) = (&mut self.inbox, self.lanes);
@@ -936,6 +922,11 @@ impl<'a, W: Write> Serve<'a, W> {
             feed(eng, &mut c.sess, &[tok]);
             j.t_feed += tf.elapsed().as_secs_f64();
             c.live.push(tok);
+            if c.draft.as_ref().is_some_and(|x| c.sess.n_past >= x.n.get() + 2048) {
+                let lg = eng.logits().to_vec();      // the commit leaves them alone, but read them first
+                eng.draft_catch_up(c.sess.n_past);
+                j.logits = Some(lg);
+            }
             if stop() { return Some("cancel"); }
             if yields() { j.logits = Some(eng.logits().to_vec()); return None; }
         }

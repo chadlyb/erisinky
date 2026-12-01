@@ -346,6 +346,10 @@ fn key(eng: &Engine, model: &str) -> std::io::Result<u64> {
     f.read_exact(&mut head)?;
     h = hash64(h, &head);
     let mut s = format!("{} {} {} {} {}", m.len(), mt, eng.gpu_name(), os_build(), eng.kv8);
+    if let Some((d, _)) = &*eng.draft.borrow() {
+        let m = std::fs::metadata(&d.path)?;
+        s += &format!(" drafter {} {}", m.len(), m.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    }
     let mut env: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
         .filter(|(k, _)| k.starts_with("INK_")).collect();
     env.sort();
