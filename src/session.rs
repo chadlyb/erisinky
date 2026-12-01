@@ -63,6 +63,7 @@ impl<'a> Session<'a> {
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
             self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
+            self.eng.encode_draft_fill(&cb, p0, t);
             cb.commit();
             inflight.push_back(cb);
             p0 += t;

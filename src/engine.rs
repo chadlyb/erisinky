@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
 mod dspark;
-pub use dspark::Drafter;
+pub use dspark::{DraftCtx, Drafter};
 
 pub const E: usize = 2304;
 pub const NH: usize = 24;
@@ -87,7 +87,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm", "k_gumbel", "k_sampstate", "k_zero",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_tapcopy", "k_slse", "k_sresid", "k_sdecide", "k_dcopyf", "k_dctx_mix", "k_dctx_fin", "k_dfill", "k_drms", "k_dqk", "k_dattn", "k_dadd", "k_dsilu", "k_dmin", "k_dmv_bf16", "k_dmgate", "k_dmfin", "k_dzero", "k_attn_hs", "k_attn_hs_comb", "k_moe_routeT", "k_moe_guT2", "k_moe_guT3", "k_moe_guT4", "k_moe_guT5", "k_moe_guT6", "k_moe_guT7", "k_moe_guT8", "k_moe_downT2", "k_moe_downT3", "k_moe_downT4", "k_moe_downT5", "k_moe_downT6", "k_moe_downT7", "k_moe_downT8", "k_mvT2", "k_mvT3", "k_mvT4", "k_mvT5", "k_mvT6", "k_mvT7", "k_mvT8", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id", "k_mix_bw_1_1", "k_mix_bw_2_1", "k_mix_bw_3_1", "k_mix_bw_4_1", "k_mix_bw_5_1", "k_mix_bw_6_1", "k_mix_bw_1_3", "k_mix_bw_2_3", "k_mix_bw_3_3", "k_mix_bw_4_3", "k_mix_bw_5_3", "k_mix_bw_6_3", "k_mix_bw_1_4", "k_mix_bw_2_4", "k_mix_bw_3_4", "k_mix_bw_4_4", "k_mix_bw_5_4", "k_mix_bw_6_4", "k_mix_bw_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_tapcopy", "k_slse", "k_sresid", "k_sdecide", "k_dcopyf", "k_dctx_mix", "k_dctx_fin", "k_dfill", "k_drms", "k_dqk", "k_dattn", "k_dctx_fing", "k_dattng", "k_dattngc", "k_dadd", "k_dsilu", "k_dmin", "k_dmv_bf16", "k_dmgate", "k_dmfin", "k_dzero", "k_attn_hs", "k_attn_hs_comb", "k_moe_routeT", "k_moe_guT2", "k_moe_guT3", "k_moe_guT4", "k_moe_guT5", "k_moe_guT6", "k_moe_guT7", "k_moe_guT8", "k_moe_downT2", "k_moe_downT3", "k_moe_downT4", "k_moe_downT5", "k_moe_downT6", "k_moe_downT7", "k_moe_downT8", "k_mvT2", "k_mvT3", "k_mvT4", "k_mvT5", "k_mvT6", "k_mvT7", "k_mvT8", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id", "k_mix_bw_1_1", "k_mix_bw_2_1", "k_mix_bw_3_1", "k_mix_bw_4_1", "k_mix_bw_5_1", "k_mix_bw_6_1", "k_mix_bw_1_3", "k_mix_bw_2_3", "k_mix_bw_3_3", "k_mix_bw_4_3", "k_mix_bw_5_3", "k_mix_bw_6_3", "k_mix_bw_1_4", "k_mix_bw_2_4", "k_mix_bw_3_4", "k_mix_bw_4_4", "k_mix_bw_5_4", "k_mix_bw_6_4", "k_mix_bw_id",
     "k_touch",
 ];
 
@@ -184,7 +184,7 @@ struct Route3Args { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, aw_off: u
 struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
 /// DSpark tap copy (prefill.metal: k_tapcopy)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct TapArgs { src_off: u32, src_half: u32, n: u32, pos0: u32, from: u32, feat: u32, ring_off: u32, pad: u32 }
+struct TapArgs { src_off: u32, src_half: u32, n: u32, pos0: u32, from: u32, feat: u32, pad: [u32; 2] }
 /// small-T split-K attention (prefill.metal: k_attn_hs / k_attn_hs_comb)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AttnHsArgs { b: AttnBArgs, kps: u32, nsplit: u32, part_off: u32, pad: u32 }
@@ -193,6 +193,8 @@ const DNT_KS: usize = 4;
 /// Batch arena rows a verify pass needs: the small-T MoE keeps its expert list in the arena's permutation buffer
 /// (TOPK per row; the list takes 641 words), and without the room it would fall back to the prefill MoE (~6 ms slower).
 pub const VERIFY_BATCH: usize = 128;
+/// positions the tap ring keeps: a prefill chunk
+pub const TAPR: usize = 4096;
 /// small-T MoE (prefill.metal: k_moe_routeT / k_moe_guT / k_moe_downT)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeTArgs { sel_off: u32, n: u32, list_off: u32, xh_off: u32, acth_off: u32, out_off: u32,
@@ -331,8 +333,6 @@ pub struct Arena {
     pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub total: u32,
     /// a verify pass's logits, one row of the output head per position (up to 8)
     pub vlog: u32,
-    /// DSpark taps: [1024 positions (ring, position % 1024)][4 features][E], f32
-    pub taps: u32,
     /// the DSpark drafter's scratch and context rings (dspark::DScratch)
     pub dsp: u32,
     /// a verify pass's conv history: [N_SLOT][3 + 8 rows][NCH], f32 (k_state_upd; verify_rollback)
@@ -341,6 +341,11 @@ pub struct Arena {
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
 const B_NVEC: usize = 10;
+
+fn half_f32(h: u16) -> f32 {
+    let (s, e, m) = (if h >> 15 != 0 { -1.0f32 } else { 1.0 }, (h >> 10) & 31, (h & 1023) as f32);
+    s * match e { 0 => m * 2f32.powi(-24), 31 => if m == 0.0 { f32::INFINITY } else { f32::NAN }, e => (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15) }
+}
 
 impl Arena {
     fn new(max_split: usize, vocab_pad: usize) -> Arena {
@@ -361,10 +366,9 @@ impl Arena {
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
         let vlog = take(8 * vocab_pad);
-        let taps = take(1024 * 4 * E);
         let dsp = take(dspark::DScratch::new(0, vocab_pad).total as usize);
         let vhist = take(N_SLOT * 11 * NCH);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, vlog, taps, dsp, vhist, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, vlog, dsp, vhist, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -393,6 +397,12 @@ pub struct Engine {
     /// DSpark: capture the drafter's target features of every position >= tap_from into the tap ring
     pub taps_on: std::cell::Cell<bool>,
     pub tap_from: std::cell::Cell<usize>,
+    /// the taps: [TAPR positions (ring)][4 features][E], half; empty until taps_begin
+    pub taps: std::cell::RefCell<Buf>,
+    /// the drafter and the live conversation's drafter context: prefills fill it (encode_draft_fill)
+    pub draft: std::cell::RefCell<Option<(std::rc::Rc<dspark::Drafter>, std::rc::Rc<dspark::DraftCtx>)>>,
+    /// fills also project the sliding-window draft layers from this position on (a prompt's last window)
+    pub draft_local: std::cell::Cell<usize>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -538,6 +548,7 @@ impl Engine {
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let tapb = gpu.buffer(64);
         let toks = gpu.buffer((max_ctx + 16) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -570,7 +581,7 @@ impl Engine {
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(),
+            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(), taps: std::cell::RefCell::new(tapb), draft: Default::default(), draft_local: Default::default(),
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -2355,11 +2366,22 @@ impl Engine {
     /// copy n rows of features (f32 or half) for positions pos0.. into the tap ring
     fn tap(&self, e: &Enc, feat: u32, src_off: u32, src_half: bool, pos0: usize, n: usize) {
         if !self.taps_on.get() { return; }
-        let a = TapArgs { src_off, src_half: src_half as u32, n: n as u32, pos0: pos0 as u32, from: self.tap_from.get() as u32, feat, ring_off: self.ar.taps, pad: 0 };
+        let a = TapArgs { src_off, src_half: src_half as u32, n: n as u32, pos0: pos0 as u32, from: self.tap_from.get() as u32, feat, pad: [0; 2] };
+        e.buf(&self.taps.borrow(), 0, 8);
         e.pso(&self.gpu.pso("k_tapcopy")); e.bytes(&a, 5); e.dispatch((E.div_ceil(256), n, 1), 256); e.barrier();
     }
     /// the tap ring row of position `pos`, feature f (0..4), as written by the last passes
-    pub fn tap_row(&self, pos: usize, f: usize) -> Vec<f32> { self.arena(self.ar.taps + (((pos % 1024) * 4 + f) * E) as u32, E) }
+    pub fn tap_row(&self, pos: usize, f: usize) -> Vec<f32> {
+        let t = self.taps.borrow();
+        let p = t.contents().as_ptr() as *const u16;
+        (0..E).map(|i| { let h = unsafe { *p.add(((pos % TAPR) * 4 + f) * E + i) }; half_f32(h) }).collect()
+    }
+    /// Capture taps from now on.
+    pub fn taps_begin(&self) {
+        *self.taps.borrow_mut() = self.gpu.buffer(TAPR * 4 * E * 2);
+        self.taps_on.set(true);
+        self.tap_from.set(0);
+    }
     /// where k_state_upd records slot `slot`'s conv history (channel offset `choff`) in a verify pass; none otherwise
     fn hist_at(&self, slot: usize, choff: usize) -> u32 {
         if self.verify.get() { self.ar.vhist + (slot * 11 * NCH + choff) as u32 } else { u32::MAX }
@@ -2418,7 +2440,7 @@ impl Engine {
     /// The target's tokens for a verify pass's t positions (q .. q + t): with `samp`, its Gumbel draw at each position
     /// (the noise plain decoding would use there); without, argmax. Into spare token slots (verify_token).
     pub fn encode_verify_sample(&self, cb: &CmdBuf, q: usize, t: usize, samp: Option<SampArgs>) {
-        assert!(t <= 5);
+        assert!(t <= 8);
         let e = Enc::new(cb);
         self.bind(&e);
         let rows = self.output.rows as usize;
