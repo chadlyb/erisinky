@@ -9,7 +9,8 @@ Numbers marked *ours* were measured here (M5 Max, 2026-11-29, `native-q8rest-o6`
 | Short name | What | Reviewed (2026-11-29/30) |
 |---|---|---|
 | erisinky | [Eriskii/erisinky](https://github.com/Eriskii/erisinky) `main` at `4be5bed`, pull requests 3 and 4 | diffs, README |
-| inkling-ikv | [write-up](https://eriskii.net/research/inkling-ikv), [code](https://github.com/Eriskii/inkling-ikv) | write-up only |
+| inkling-ikv | [write-up](https://eriskii.net/research/inkling-ikv), [code](https://github.com/Eriskii/inkling-ikv) | write-up; benchmark reports at `ab18bc6` |
+| djkz | [djkz/inkling-ikv](https://github.com/djkz/inkling-ikv) at `f0deb79`, [djkz/erisinky](https://github.com/djkz/erisinky) at `b0486e7` | README, engine diff (140 lines over `4be5bed`), loop guard and budget code; nothing built |
 | inky | [robotgamedevelopers/inky](https://github.com/robotgamedevelopers/inky) | docs, selected commits, benchmarked |
 | chrispatil | [inkling-2-mini-metal-kernel-tuning](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning) (Strata, M3 Max) | README |
 | inky-lambda | [antstanley/inky-lambda](https://github.com/antstanley/inky-lambda) (CUDA) | docs |
@@ -60,7 +61,7 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 - **Prepare expected file reads while idle** (inkspren): precompute the state after a likely tool result.
 - **GPU top-k candidates for the CPU sampler** (inky `9414320`, inkspren): the exact draw from a short list, so top-k / top-p requests chain. inky's commit wasn't fully tested.
 - **An Anthropic Messages API** (inky, inkspren), for clients that speak only that.
-- **Position-free document cartridges** (inkling-ikv). Digest a file once, paste it at any offset. Approximate: 16–17 of 25 tasks, against 21–25 at full precision; inky and Eris recompute 1,000–2,500 tokens around a paste. 46K tokens in 1.8 s there; a plain prefill is ~13 s here (estimate). Only for large documents read again and again.
+- **Position-free document cartridges** (inkling-ikv). Digest a file once, paste it at any offset. Approximate: 16–17 of 25 tasks, against 21–25 at full precision; inky and Eris recompute 1,000–2,500 tokens around a paste. 46K tokens in 1.8 s there; a plain prefill is ~13 s here (estimate). Only for large documents read again and again. Its authors' agent runs (one task, one run per setup, effort 0.1) show no gain with a dense cache: 552 s with cartridges against 402 s without, after four files pasted together confused the model. With the sparse cache 366 s and 488 s against 468 s, the faster one with the worse patch. Less time to first token, more turns.
 - **Sparse paging** (erisinky, inky, inky-lambda). Dense wins below ~70K by Eris's own table. Only for far longer contexts than agents use here.
 - **Images and PDFs** (inkling-server: the mmproj encoder, 8.4e-3 from llama.cpp's embeddings).
 - **Attention LoRA adapters** (inkling-server): 10–13% slower on an M1 Pro.
@@ -71,7 +72,9 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
   - *Their evidence:* 6 of 9 selected hard problems against 4 without. With the second detector, AIME 2026 went from 26 to 29 of 30 and 23% fewer tokens (their result files, read here; one run, one seed, IQ3 weights): 25 of the 26 earlier solves unchanged to the token. But the token cap doubled (65K to 131K) and one of the three rescues needed 95K tokens, and that problem's loop was one of those the detector was built on. So two clean rescues.
   - *Ours:* in four runs' logs (2026-11-22/23), 32 of 794 requests hit the 8,192-token thinking budget, and 21% of all generated tokens were in those replies' thinking. Whether they were loops isn't known: no text is logged.
   - *First step:* run only the exact-repeat detector (no GPU work) over long thinking and count. If it fires often, the cheap action is ending the thinking there, as the budget does; zeroing the heads is the larger one.
+  - *A wider detector is worse* (*ours*, 2026-11-30: djkz's guard, ported, over recorded thinking, AIME 2026 at effort 0.7). Its low-novelty rule (few new token pairs per 64) fires in 15 of the 24 solved runs, well before their ends, and in all 6 unsolved ones: it finds length, not loops. Its exact-repeat and 4-gram rules fire in none of the solved and 2 of the unsolved, and those repeats ended by themselves. Not run live: a reply cut short might still be right.
   - Their Metal sensor kernel adds the excess without the (1 − decay) factor the ROCm one has, so it would trip about 10 times as easily: copy the ROCm formula.
+- **Extra passes and dropped experts** (djkz). Running the loop a fourth time while decoding scores 0–1 of 10. Dropping the top expert from the last pass on keeps 9 of 10 (the flag also drops it in the six layers after the loop, which the README doesn't say). Using either as an uncertainty signal costs half the speed, and the plain logit margin does better (0.82 against 0.69–0.72, 20 cases). No result files in the repository. Nothing to take.
 - **LoopCD** (paper; in inky `--loopcd`, off by default; on by default in inkspren as LoopCD-Hidden). loopcd-ots found no significant change even on Ouro, a model trained to loop (−0.3 and +0.5 points). inkspren's own runs (greedy, 16K limit): LoopCD-Hidden 26 of 30 on AIME 2024 against 27 without, 2 of 10 on new problems against 4. A small set, no sign of a gain. Costs ~15% decode in inky-lambda (119.6 to 101.8 tok/s). Needs an accuracy test first.
 - **Check long context against llama.cpp:** logits beyond ~16K, see TODO.
 
