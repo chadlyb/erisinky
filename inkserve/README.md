@@ -70,7 +70,7 @@ It has no authentication, so keep it on loopback behind m5relay. Images and audi
 ### Tool calls
 
 At temperature 1, ~1 in 10 tool calls came out broken (2026-12-01; 60 seeds of one short agent prompt at `low` effort, 4–10 broken by path). The cause is the model, not the engine: right after `{"name":"read_file"`, where `,` belongs, it puts only 76–89% on the comma and ~10% on a long tail of junk tokens (`嗜`, `쎇`, `𣊁`, ...), each ~1e-6 but many. llama.cpp with the Q8_0 file gives the same distribution. Three fixes, together 0 broken of 60 by both paths:
-- `-min-p 0.05` cuts that tail (10 → 4 of 60 on the GPU path).
+- `-min-p 0.05` cuts that tail (10 → 4 of 60 on the GPU path). Accuracy is unchanged: 60 AIME 2025/2026 problems (effort 0.7, seed 42, the 8,192-token thinking budget, 16,384 cap) gave 48 right against 46 without it, 42 right in both, with 4% fewer tokens; one seed, so the +2 is noise.
 - `<|endoftext|>` (a pretraining separator, ~1% there) is never drawn; after it the model wrote unrelated documents.
 - A call whose envelope is damaged right after the name (`{"name":"read_file"args":{...}}`, a lost comma) is repaired when the text starts with the header's tool name and a complete JSON object follows; the log notes it. Other damage still goes to the client as text, with a warning in the log.
 
