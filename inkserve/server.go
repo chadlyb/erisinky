@@ -20,7 +20,8 @@ type Defaults struct {
 	Temperature float64
 	TopP        float64
 	TopK        int
-	MaxTokens   int // 0: up to the end of the context
+	MinP        float64 // 0: off
+	MaxTokens   int     // 0: up to the end of the context
 }
 
 // Server serves an OpenAI-style API for one model.
@@ -68,6 +69,7 @@ type chatRequest struct {
 	Temperature         *float64        `json:"temperature"`
 	TopP                *float64        `json:"top_p"`
 	TopK                *int            `json:"top_k"`
+	MinP                *float64        `json:"min_p"`
 	Seed                *uint64         `json:"seed"`
 	Stop                json.RawMessage `json:"stop"`
 	ReasoningEffort     any             `json:"reasoning_effort"`
@@ -120,7 +122,7 @@ func (s *Server) prepare(req *chatRequest) (string, GenParams, []string, *apiErr
 	if err != nil {
 		return "", GenParams{}, nil, badRequest("%v", err)
 	}
-	p := GenParams{MaxTokens: s.Defaults.MaxTokens, Temp: s.Defaults.Temperature, TopP: s.Defaults.TopP, TopK: s.Defaults.TopK,
+	p := GenParams{MaxTokens: s.Defaults.MaxTokens, Temp: s.Defaults.Temperature, TopP: s.Defaults.TopP, TopK: s.Defaults.TopK, MinP: s.Defaults.MinP,
 		Seed: rand.Uint64(), Budget: s.Defaults.Budget}
 	for _, v := range []*int{req.MaxTokens, req.MaxCompletionTokens} {
 		if v != nil {
@@ -141,6 +143,12 @@ func (s *Server) prepare(req *chatRequest) (string, GenParams, []string, *apiErr
 	}
 	if req.TopK != nil {
 		p.TopK = max(*req.TopK, 0)
+	}
+	if req.MinP != nil {
+		if *req.MinP < 0 || *req.MinP >= 1 {
+			return "", GenParams{}, nil, badRequest("min_p must be at least 0 and below 1")
+		}
+		p.MinP = *req.MinP
 	}
 	if req.Seed != nil {
 		p.Seed = *req.Seed
@@ -395,7 +403,9 @@ func (s *Server) logRequest(res GenResult, err error, start time.Time, g GenPara
 		tps = float64(res.GenTokens) / res.Gen.Seconds()
 	}
 	status := res.Reason
-	if err != nil {
+	if errors.Is(err, context.Canceled) {
+		status = "cancel" // the client went away
+	} else if err != nil {
 		status = "error: " + err.Error()
 	}
 	first := "-"
@@ -403,13 +413,16 @@ func (s *Server) logRequest(res GenResult, err error, start time.Time, g GenPara
 		first = fmt.Sprintf("%.2fs", res.First.Seconds())
 	}
 	s.Log.Printf("prompt=%d cached=%d prefill=%.2fs gen=%d think=%d decode=%.1ftok/s tools=%d total=%.1fs "+
-		"open=%d queue=%.2fs wait=%.2fs why=%s first=%s paused=%.2fs lane=%s lanes=%d from=%s free=%s temp=%s top_p=%s top_k=%d end=%s",
+		"open=%d queue=%.2fs wait=%.2fs why=%s first=%s paused=%.2fs lane=%s lanes=%d from=%s free=%s temp=%s top_p=%s top_k=%d min_p=%s end=%s",
 		res.PromptTokens, res.CachedTokens, res.Prefill.Seconds(), res.GenTokens, res.ThinkTokens, tps, len(p.ToolCalls),
 		time.Since(start).Seconds(),
 		res.Open, res.Queue.Seconds(), res.Wait.Seconds(), orDash(res.Why), first, res.Paused.Seconds(), orDash(res.Lane), res.Lanes,
-		orDash(res.From), orDash(res.Free), ftoa(g.Temp), ftoa(g.TopP), g.TopK, status)
+		orDash(res.From), orDash(res.Free), ftoa(g.Temp), ftoa(g.TopP), g.TopK, ftoa(g.MinP), status)
 	if p.Malformed > 0 {
 		s.Log.Printf("warning: %d tool-call message(s) did not parse; passed on as text", p.Malformed)
+	}
+	if p.Repaired > 0 {
+		s.Log.Printf("note: %d tool call(s) repaired (envelope damaged after the name)", p.Repaired)
 	}
 }
 

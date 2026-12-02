@@ -1052,15 +1052,34 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
 // softmax(softcap(l) / T) exactly; u comes from a hash of (seed, position, token). Then k_argmax1/2 pick the token, and
 // k_sampstate applies the thinking budget as serve.rs's CPU loop does. State: toks[state + 0..3] = thinking, thinking
 // tokens so far, budget hit (3 spare slots past the context).
-struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, think, end, budget, state; float temp, softcap; uint bad_slot; };
+// min_p > 0: tokens whose probability is below min_p times the most likely token's are left out (min-p sampling). The
+// most likely token's raw logit comes from k_argmax1's partials at part_off (128 of them); the softcap is monotonic.
+// ban_p1 > 0: token ban_p1 - 1 is never drawn (inkserve: <|endoftext|>, a pretraining separator, never part of a reply).
+struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, think, end, budget, state; float temp, softcap; uint bad_slot; float min_p; uint part_off; uint ban_p1; uint pad_s0, pad_s1, pad_s2; };
 inline uint mix32(uint h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16; return h; }
 kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
-                     uint i [[thread_position_in_grid]]) {
+                     uint i [[thread_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float zm[4];
+    const bool minp = a.min_p > 0.0f && a.temp > 0.0f;
+    if (minp) {
+        // the most likely token's raw logit, from k_argmax1's 128 partials (bad values there are +inf: nothing passes,
+        // and the invalid logit below is flagged anyway)
+        const float v = tid < 128 ? A[a.part_off + 2 * tid] : -INFINITY;
+        const float m = simd_max(v);
+        if (lane == 0 && sg < 4) zm[sg] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (i >= a.n) return;
     const uint raw = ((device const uint *) A)[a.logits_off + i];
     if (nonfinite(raw)) { A[a.logits_off + i] = INFINITY; return; }     // checked before the softcap can hide it
     float x = as_type<float>(raw);
     if (a.softcap > 0.0f) x = a.softcap * precise::tanh(x / a.softcap);
+    if (minp) {
+        float mr = max(max(zm[0], zm[1]), max(zm[2], zm[3]));
+        if (a.softcap > 0.0f) mr = a.softcap * precise::tanh(mr / a.softcap);
+        if ((x - mr) / a.temp < precise::log(a.min_p)) { A[a.logits_off + i] = -INFINITY; return; }
+    }
     if (a.temp > 0.0f) {
         const uint h = mix32(mix32(mix32(mix32(i ^ 0x9e3779b9u) ^ a.pos) ^ a.seed_lo) ^ a.seed_hi);
         // u in (0, 1), never 1: 23 random bits plus a half step are exact in a float (24 bits would round the top value up
@@ -1069,6 +1088,7 @@ kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buf
         x = x / a.temp - precise::log(-precise::log(u));
     }
     if (toks[a.state + 2] != 0 && i == a.think) x = -INFINITY;     // after the budget ends thinking, it stays ended
+    if (a.ban_p1 != 0 && i == a.ban_p1 - 1) x = -INFINITY;
     A[a.logits_off + i] = x;
 }
 kernel void k_sampstate(constant SampArgs & a [[buffer(5)]], device int * toks [[buffer(6)]], uint i [[thread_position_in_grid]]) {

@@ -271,7 +271,11 @@ struct ArgmaxArgs { logits_off: u32, n: u32, part_off: u32, nparts: u32, out_ind
 /// Sampling on the GPU for a decode step's argmax (kernels.metal: k_gumbel, k_sampstate). Set through `Engine::samp`.
 #[repr(C)] #[derive(Clone, Copy, Default, Debug)]
 pub struct SampArgs { pub logits_off: u32, pub n: u32, pub seed_lo: u32, pub seed_hi: u32, pub pos: u32, pub think: u32, pub end: u32,
-                      pub budget: u32, pub state: u32, pub temp: f32, pub softcap: f32, pub bad_slot: u32 }
+                      pub budget: u32, pub state: u32, pub temp: f32, pub softcap: f32, pub bad_slot: u32,
+                      /// min-p sampling (0: off): leave out tokens below min_p times the most likely one's probability
+                      pub min_p: f32, pub part_off: u32,
+                      /// a token never drawn, plus one (0: none)
+                      pub ban_p1: u32, pub pad: [u32; 3] }
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
@@ -2032,13 +2036,21 @@ impl Engine {
     }
     /// the logits' argmax -> toks[pos + 1]; with `samp` set, a Gumbel-max draw and the thinking budget's state machine
     fn sample_tail(&self, e: &Enc, pos: usize) {
-        let samp = self.samp.get().map(|s| SampArgs { pos: pos as u32, logits_off: self.ar.logits, ..s });
+        let samp = self.samp.get().map(|s| self.minp_pre(e, SampArgs { pos: pos as u32, logits_off: self.ar.logits, ..s }));
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_gumbel", s, (self.n_vocab.div_ceil(256), 1, 1), 256); }
         let nparts = 128u32;
         let am = ArgmaxArgs { logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts, out_index: pos as u32 + 1, bad_slot: self.bad_slot(), pad: [0; 2] };
         self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
         self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_sampstate", s, (1, 1, 1), 32); }
+    }
+    /// For min-p: the row's maximum, as k_argmax1's partials (the second half of the argmax scratch), for k_gumbel to read
+    pub(crate) fn minp_pre(&self, e: &Enc, s: SampArgs) -> SampArgs {
+        if s.min_p <= 0.0 || s.temp <= 0.0 { return s; }
+        let part_off = self.ar.amax + 256;
+        let am = ArgmaxArgs { logits_off: s.logits_off, n: self.n_vocab as u32, part_off, nparts: 128, out_index: 0, bad_slot: self.bad_slot(), pad: [0; 2] };
+        self.go(e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
+        SampArgs { part_off, ..s }
     }
     /// Draw toks[pos + 1] from the logits already in the arena (the last prefill's), as a decode step's tail does.
     pub fn encode_sample(&self, cb: &CmdBuf, pos: usize) {
@@ -2475,7 +2487,7 @@ impl Engine {
         let rows = self.output.rows as usize;
         for i in 0..t {
             let lo = self.ar.vlog + (i * rows) as u32;
-            if let Some(sa) = samp { self.go(&e, C_ARGMAX, "k_gumbel", &SampArgs { logits_off: lo, pos: (q + i) as u32, ..sa }, (self.n_vocab.div_ceil(256), 1, 1), 256); }
+            if let Some(sa) = samp { let g = self.minp_pre(&e, SampArgs { logits_off: lo, pos: (q + i) as u32, ..sa }); self.go(&e, C_ARGMAX, "k_gumbel", &g, (self.n_vocab.div_ceil(256), 1, 1), 256); }
             let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + i) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
             self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
             self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);

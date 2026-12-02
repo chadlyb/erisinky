@@ -58,6 +58,28 @@ func TestParserMalformedToolCallBecomesText(t *testing.T) {
 	}
 }
 
+func TestParserRepairsDamagedEnvelope(t *testing.T) {
+	// shapes the model wrote at temperature 1 (2026-12-01): the comma or the "args" key lost, or a stray token after the name
+	for _, body := range []string{`{"name":"read_file"args":{"path":"main.go"}}`, `{"name":"read_file":{"path":"main.go"}}`,
+		`{"name":"read_file"吸收"args":{"path":"main.go"}}`, `{"name":"read_file"{"path":"main.go"}}`} {
+		p := NewParser(nil)
+		run(p, []tok{ctl(tokModel), txt("read_file"), ctl(tokInvokeJSON), txt(body), ctl(tokEnd)})
+		if len(p.ToolCalls) != 1 || p.Repaired != 1 || p.Malformed != 0 || p.ToolCalls[0].Function.Name != "read_file" ||
+			p.ToolCalls[0].Function.Arguments != `{"path":"main.go"}` {
+			t.Errorf("%s: calls %v repaired %d malformed %d", body, p.ToolCalls, p.Repaired, p.Malformed)
+		}
+	}
+	// not repaired: another name than the header's, arguments that don't parse, no header name
+	for _, c := range [][2]string{{"read_file", `{"name":"write_file"x":{"path":"a"}}`}, {"read_file", `{"name":"read_file"x":"{\"path\":1}"}`},
+		{"", `{"name":"read_file"x":{"path":"a"}}`}} {
+		p := NewParser(nil)
+		run(p, []tok{ctl(tokModel), txt(c[0]), ctl(tokInvokeJSON), txt(c[1]), ctl(tokEnd)})
+		if len(p.ToolCalls) != 0 || p.Malformed != 1 {
+			t.Errorf("%q %s: calls %v malformed %d", c[0], c[1], p.ToolCalls, p.Malformed)
+		}
+	}
+}
+
 func TestParserSplitUTF8(t *testing.T) {
 	p := NewParser(nil)
 	e := "é" // 0xC3 0xA9

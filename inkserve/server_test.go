@@ -129,8 +129,8 @@ func TestLog(t *testing.T) {
 		code       int
 	}{
 		{`"report"}],"top_p":0.9,"top_k":40`, `^prompt=5 cached=3 prefill=0.02s gen=3 think=0 decode=100.0tok/s tools=0 total=\d+\.\ds ` +
-			`open=1 queue=0.00s wait=1.50s why=opening first=\d+\.\d\ds paused=0.25s lane=taken lanes=4 from=slot free=87 temp=1 top_p=0.9 top_k=40 end=stop\n$`, 200},
-		{`"broken"}]`, ` why=- first=\d+\.\d\ds paused=0.00s lane=- lanes=0 from=- free=- temp=1 top_p=1 top_k=0 end=error: engine: a GPU command`, 500},
+			`open=1 queue=0.00s wait=1.50s why=opening first=\d+\.\d\ds paused=0.25s lane=taken lanes=4 from=slot free=87 temp=1 top_p=0.9 top_k=40 min_p=0 end=stop\n$`, 200},
+		{`"broken"}]`, ` why=- first=\d+\.\d\ds paused=0.00s lane=- lanes=0 from=- free=- temp=1 top_p=1 top_k=0 min_p=0 end=error: engine: a GPU command`, 500},
 		{`"toolong"}]`, ` gen=0 .* first=- .* end=context\n$`, 400},
 	} {
 		buf.Reset()

@@ -2196,6 +2196,7 @@ kernel void k_dzero(device float * A [[buffer(2)]], constant DEwArgs & a [[buffe
 // (toks[slot0 + i]) ends up holding the target's token for position q0 + 1 + i: x_i if accepted, else the residual
 // draw. Exact in distribution. Noise: the residual uses a second Gumbel stream, the acceptance test a uniform stream.
 struct SpecArgs { SampArgs s; uint p_off, q_off, res_off, lse_off, depth, q0, slot0, rows; };
+inline bool spec_ban(uint v, bool think_banned, constant SampArgs & s) { return (think_banned && v == s.think) || (s.ban_p1 != 0 && v == s.ban_p1 - 1); }
 inline float spec_z(float x, constant SampArgs & s) { return (s.softcap > 0.0f ? s.softcap * precise::tanh(x / s.softcap) : x) / s.temp; }
 inline float spec_u(uint seed_lo, uint seed_hi, uint pos, uint salt) {
     const uint h = mix32(mix32(mix32(mix32(salt ^ 0x9e3779b9u) ^ pos) ^ seed_lo ^ 0xa5a5a5a5u) ^ seed_hi);
@@ -2213,10 +2214,20 @@ kernel void k_slse(device float * A [[buffer(2)]], device int * toks [[buffer(6)
     const bool ban = toks[a.s.state + 2] != 0;
     float m = -INFINITY;
     for (uint v = tid; v < a.s.n; v += 1024) if (nonfinite(((device const uint *) z)[v])) toks[a.s.bad_slot] = 1;
-    for (uint v = tid; v < a.s.n; v += 1024) if (!(ban && v == a.s.think)) m = max(m, spec_z(z[v], a.s));
+    // min-p on the target's rows: the cut is relative to the most likely token (the banned think token included, as
+    // k_gumbel's partials include it); its threshold goes to lse_off + 32 + i for k_sresid and k_sdecide
+    float thr = -INFINITY;
+    if (which == 0 && a.s.min_p > 0.0f) {
+        float mall = -INFINITY;
+        for (uint v = tid; v < a.s.n; v += 1024) mall = max(mall, spec_z(z[v], a.s));
+        mall = tg_max(mall, sh, sg, lane, 32);
+        thr = mall + precise::log(a.s.min_p);
+        if (tid == 0) A[a.lse_off + 32 + i] = thr;
+    }
+    for (uint v = tid; v < a.s.n; v += 1024) if (!spec_ban(v, ban, a.s)) { const float zz = spec_z(z[v], a.s); if (zz >= thr) m = max(m, zz); }
     m = tg_max(m, sh, sg, lane, 32);
     float sum = 0;
-    for (uint v = tid; v < a.s.n; v += 1024) if (!(ban && v == a.s.think)) sum += exp(spec_z(z[v], a.s) - m);
+    for (uint v = tid; v < a.s.n; v += 1024) if (!spec_ban(v, ban, a.s)) { const float zz = spec_z(z[v], a.s); if (zz >= thr) sum += exp(zz - m); }
     sum = tg_sum(sum, sh, sg, lane, 32);
     if (tid == 0) A[a.lse_off + i * 2 + which] = m + log(sum);
 }
@@ -2225,8 +2236,9 @@ kernel void k_sresid(device float * A [[buffer(2)]], device int * toks [[buffer(
                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint v = tgp.x * 256 + tid, i = tgp.y;
     if (v >= a.s.n) return;
-    const bool ban = toks[a.s.state + 2] != 0 && v == a.s.think;
-    const float lp = spec_z(A[a.p_off + (ulong) i * a.rows + v], a.s) - A[a.lse_off + i * 2];
+    const bool ban = spec_ban(v, toks[a.s.state + 2] != 0, a.s);
+    const float zp = spec_z(A[a.p_off + (ulong) i * a.rows + v], a.s);
+    const float lp = (a.s.min_p > 0.0f && zp < A[a.lse_off + 32 + i]) ? -INFINITY : zp - A[a.lse_off + i * 2];
     const float lq = spec_z(A[a.q_off + (ulong) i * a.rows + v], a.s) - A[a.lse_off + i * 2 + 1];
     const float r = exp(lp) - exp(lq);
     float w = -INFINITY;
@@ -2243,7 +2255,9 @@ kernel void k_sdecide(device float * A [[buffer(2)]], device int * toks [[buffer
                       uint i [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
     const uint x = (uint) toks[a.q0 + 1 + i];
-    const float lp = spec_z(A[a.p_off + (ulong) i * a.rows + x], a.s) - A[a.lse_off + i * 2];
+    if (spec_ban(x, toks[a.s.state + 2] != 0, a.s)) return;              // the target never draws it (the drafter doesn't either)
+    const float zp = spec_z(A[a.p_off + (ulong) i * a.rows + x], a.s);
+    const float lp = (a.s.min_p > 0.0f && zp < A[a.lse_off + 32 + i]) ? -INFINITY : zp - A[a.lse_off + i * 2];
     const float lq = spec_z(A[a.q_off + (ulong) i * a.rows + x], a.s) - A[a.lse_off + i * 2 + 1];
     const float u = spec_u(a.s.seed_lo, a.s.seed_hi, a.q0 + i, 0x7fffffffu);
     if (u < exp(min(0.0f, lp - lq))) toks[a.slot0 + i] = (int) x;
