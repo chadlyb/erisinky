@@ -12,7 +12,17 @@ Exact speed work (replies stay bit-identical), in order:
    - an exact kernel rewrite has almost nothing to take at long context.
    - the 8-bit cache (`--kv8`, not exact) gives only +1.9% at 30K and +3.1% at 54K: its kernel is limited by the dequantizing arithmetic (~320 GB/s of 8-bit data), not memory. Worth it only if that kernel reached the memory's rate (up to ~1.5 ms at 54K), and then it still needs a drift check.
    - at 2K, 24 splits is still the best (attention + combine 1.16 ms; 12 splits 1.32, 32 splits 1.14 but the step is slower, 48 splits 1.19).
-4. **DSpark's cost table.** The constants that choose the draft depth (`COST` in `src/serve.rs`) were measured at 2.4K context, before the split count changed. Remeasure them, perhaps per context length (fixed tables keep "a seed always gives the same reply").
+4. ~~**DSpark's cost table.**~~ Measured, not adopted (2026-12-01). Whole cycles timed with `spectest` (draft + verify + the wait, over a GPU-chained plain step), 400 tokens at T = 1, depths 1–7:
+
+   | Context | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+   |---|---|---|---|---|---|---|---|
+   | 2K | 1.75 | 2.02 | 2.31 | 2.74 | 3.09 | 3.71 | 3.79 |
+   | 8K | 1.81 | 2.06 | 2.36 | 2.73 | 3.10 | 3.67 | 3.80 |
+   | 16K | 1.85 | 2.08 | 2.34 | 2.69 | 3.02 | 3.51 | 3.62 |
+   | 30K | 1.96 | 2.15 | 2.42 | 2.73 | 3.05 | 3.49 | 3.60 |
+   | `COST` in `src/serve.rs` | 1.64 | 1.88 | 2.22 | 2.6 | 3.0 | 3.4 | 3.8 |
+
+   Context barely matters. Used in the server (interpolated by position), the table was slower on the 59 agent turns: 96.6 against 100.5 tok/s (half the replies differ, so noisy; `review`, the same length, went from 96.3 to 82.5). Higher costs at short depths push it to deep drafts and plain stretches. The old constants stay. `spectest` past ~32K tokens stops at a K/V capacity assert in `encode_prefill` (not investigated).
 
 ## Next
 
