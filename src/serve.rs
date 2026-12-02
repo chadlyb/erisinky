@@ -1,6 +1,6 @@
 //! `inkling serve`: a long-lived engine for a front end (inkserve) that talks to it over stdin and stdout.
 //!
-//! Up to `lanes` requests run interleaved, each in its own context (INKSERVE_LANES, default 1; always 1 with DSpark or
+//! Up to `lanes` requests run interleaved, each in its own context (INKSERVE_LANES, default 1; always 1 with
 //! --kv-disk). Others wait. The protocol is line-based:
 //!
 //! front end -> engine
@@ -47,9 +47,10 @@
 //!
 //! DSpark (DSPARK.md). Started with a drafter (`inkling serve --ref Inkling-2-Mini-dspark.gguf`), the GPU path decodes
 //! speculatively instead (`gen_dspark`): the drafter proposes DEPTH tokens, one verify pass checks them, and standard
-//! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 3).
+//! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 7).
 
-use crate::engine::{Drafter, Engine, KvBufs, SampArgs, EXT, VERIFY_BATCH};
+use crate::engine::{DraftCtx, Drafter, Engine, KvBufs, SampArgs, EXT, VERIFY_BATCH};
+use std::rc::Rc;
 use crate::prefix::{add_point, best_point, common, Cache, Kind, Point, State};
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
@@ -240,32 +241,37 @@ fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u
 ///
 /// The last anchor goes through one decode step at the end, so the state matches plain decoding's (which also feeds the
 /// stop token). The draws differ from `gen_chained`'s (another random stream), with the same distribution.
+/// Where gen_dspark paused: the last token streamed (not yet fed), the sampler's state and what it has learned.
+struct Spec { anchor: u32, thinking: bool, ban: bool, acc_p: [f64; 7], seen: [usize; 7], use_ds: bool, stretch: usize, n_ds: usize, left: usize }
+
 #[allow(clippy::too_many_arguments)]
-fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi: usize, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer,
-              think: u32, end: u32, stop: &mut dyn FnMut() -> bool, out: &mut impl Write, tag: &str, gen: &mut usize, think_n: &mut usize) -> &'static str {
-    if r.max == 0 { return "length"; }
+fn gen_dspark(eng: &Engine, d: &Drafter, x: &DraftCtx, max_depth: usize, sess: &mut Session, live: &mut Vec<u32>, r: &Req, tk: &Tokenizer,
+              think: u32, end: u32, stop: &mut dyn FnMut() -> bool, yields: &mut dyn FnMut() -> bool,
+              saved: &mut Option<Spec>, out: &mut impl Write, tag: &str, gen: &mut usize, think_n: &mut usize) -> Option<&'static str> {
+    if r.max == 0 { return Some("length"); }
     let state = eng.max_ctx;                     // the sampler state slots: [thinking, thinking tokens, think banned]
-    eng.set_tokens(state, &[0, 0, 0]);
+    let old = saved.take();
+    eng.set_tokens(state, &old.as_ref().map_or([0, 0, 0], |o| [o.thinking as u32, *think_n as u32, o.ban as u32]));
     let sa = SampArgs { n: eng.n_vocab as u32, seed_lo: r.seed as u32, seed_hi: (r.seed >> 32) as u32, think, end,
                         budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, ..Default::default() };
     let samp = (r.temp > 0.0).then_some(sa);     // None: greedy drafts and verify
     let mut q = sess.n_past;                     // the anchor's position
     let (t0, prof) = (Instant::now(), std::env::var("INKSERVE_PROF").is_ok());
     let always = std::env::var("INKSERVE_DSPARK_ALWAYS").is_ok();
-    // the first token, and the drafter's context: the taps of the last 1023 positions whose tap ring slots still hold
-    // them (`tap_hi`: the highest position whose tap was written; an earlier reply may have run past this prompt's end)
-    eng.samp.set(Some(sa));
-    let cb = eng.gpu.cmd();
-    eng.encode_sample(&cb, q - 1);
-    cb.commit();
-    eng.samp.set(None);
-    eng.draft_reset();
-    let c0 = (tap_hi + 1).max(q).saturating_sub(1023).max(tap_lo).min(q);
-    let cb2 = eng.gpu.cmd();
-    eng.encode_draft_commit(d, &cb2, c0, q - c0);
-    cb2.commit();
-    cb2.waitUntilCompleted();
-    let (mut thinking, mut ban) = (false, false);
+    eng.draft_local.set(0);                      // every new token also enters the windows
+    match &old {
+        Some(o) => eng.set_tokens(q, &[o.anchor]),
+        None => {
+            // the first token
+            eng.samp.set(Some(sa));
+            let cb = eng.gpu.cmd();
+            eng.encode_sample(&cb, q - 1);
+            cb.commit();
+            cb.waitUntilCompleted();
+            eng.samp.set(None);
+        }
+    }
+    let (mut thinking, mut ban) = old.as_ref().map_or((false, false), |o| (o.thinking, o.ban));
     let t_setup = t0.elapsed().as_secs_f64();
     // stream one token; Some(reason) if generation stops with it as the last
     let mut emit = |tok: u32, pos: usize, gen: &mut usize, think_n: &mut usize, thinking: &mut bool| -> Option<&'static str> {
@@ -278,15 +284,15 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
         if *gen >= r.max || pos + 3 >= eng.max_ctx { return Some("length"); }
         None
     };
-    let mut reason = if eng.bad_logits() { Some("error") } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
-    let mut pending = 0usize;                    // positions fed since the drafter last saw the taps
+    let mut reason = if eng.bad_logits() { Some("error") } else if old.is_some() { None } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
     let mut inflight: Option<crate::metal::CmdBuf> = None;     // a plain step that already fed the anchor
     // the fall-back's measurements: plain step ms, and averages of tokens and ms per cycle
-    let (mut use_ds, mut stretch, mut n_ds) = (always, 16usize, 0usize);
+    let (mut use_ds, mut stretch, mut n_ds) = old.as_ref().map_or((always, 16usize, 0usize), |o| (o.use_ds, o.stretch, o.n_ds));
     // cycle ms over plain step ms by depth (prof_verify at 2.4K context plus the draft), until measured
     // cycle cost in plain steps by depth: verify pass + draft over a decode step (prof_verify at ~2.4K context)
     const COST: [f64; 8] = [1.0, 1.64, 1.88, 2.22, 2.6, 3.0, 3.4, 3.8];
-    let (mut step_ms, cost, mut acc_p) = (0f64, COST, [0.7f64, 0.6, 0.55, 0.5, 0.5, 0.5, 0.5]);
+    let (mut step_ms, cost) = (0f64, COST);
+    let (mut acc_p, mut seen) = old.as_ref().map_or(([0.7f64, 0.6, 0.55, 0.55, 0.55, 0.55, 0.55], [0usize; 7]), |o| (o.acc_p, o.seen));
     // expected tokens per plain step of a cycle at depth dd
     let rate = |dd: usize, acc_p: &[f64; 7], cost: &[f64; 8]| {
         let (mut e, mut pr) = (1.0, 1.0);
@@ -295,15 +301,19 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
     };
     let mut by_depth = [0usize; 8];
     let (mut cycles, mut ds_toks, mut t_gpu, mut plain_toks) = (0usize, 0usize, 0f64, 0usize);
-    while reason.is_none() {
+    let mut paused = false;
+    // what is left of a stretch that was paused: pausing changes nothing that a seed decides
+    let mut left = old.as_ref().map_or(0, |o| o.left);
+    while reason.is_none() && !paused {
         if !use_ds {
             // a stretch of plain steps, one in flight: the step for position i feeds token i and draws token i + 1
             eng.samp.set(Some(sa));
             let (tp, q_in) = (Instant::now(), q);
+            let len = if left > 0 { std::mem::take(&mut left) } else { stretch };
             if q >= eng.kv_capacity() { eng.gen_reserve(q); }
             let mut cur = eng.step(q, true, true);
             loop {
-                let more = q + 1 - q_in < stretch && q + 4 < eng.max_ctx;
+                let more = !paused && q + 1 - q_in < len && q + 4 < eng.max_ctx;
                 let next = more.then(|| {
                     if q + 1 >= eng.kv_capacity() { cur.waitUntilCompleted(); eng.gen_reserve(q + 1); }
                     eng.step(q + 1, true, true)
@@ -312,6 +322,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
                 q += 1;
                 reason = if eng.bad_logits() { Some("error") } else { emit(eng.token_at(q), q, gen, think_n, &mut thinking) };
                 if reason.is_none() && stop() { reason = Some("cancel"); }
+                paused |= reason.is_none() && yields();      // the step in flight is the last
                 match next {
                     Some(nx) if reason.is_some() => { inflight = Some(nx); break; }
                     Some(nx) => cur = nx,
@@ -322,11 +333,12 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
             // the GPU sampler state ran these tokens (its forced end and ban included)
             thinking = eng.token_at(state) != 0;
             ban = eng.token_at(state + 2) != 0;
-            pending += q - q_in;
             plain_toks += q - q_in;
             step_ms = tp.elapsed().as_secs_f64() * 1e3 / (q - q_in) as f64;
             sess.n_past = q;
+            if paused && q - q_in < len { left = len - (q - q_in); continue; }
             (use_ds, n_ds) = (true, 0);
+            x.reserve(eng, q + 16);
             continue;
         }
         let depth = if always { max_depth } else {
@@ -334,10 +346,12 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
         };
         if q + depth + 3 >= eng.max_ctx { reason = Some("length"); break; }
         if q + depth >= eng.kv_capacity() { eng.gen_reserve(q + depth); }
-        let saved = eng.swa_save(q, depth + 1);
+        x.reserve(eng, q + 16);
+        let rows = eng.swa_save(q, depth + 1);
         let cb = eng.gpu.cmd();
-        if pending > 0 { eng.encode_draft_commit(d, &cb, q - pending, pending); }
-        eng.encode_draft(d, &cb, q, depth, samp);
+        let from = x.n.get().min(q);
+        eng.encode_draft_commit(d, x, &cb, from, q - from);
+        eng.encode_draft(d, x, &cb, q, depth, samp);
         eng.encode_verify(&cb, q, depth + 1);
         match samp { Some(sa) => eng.encode_verify_spec(&cb, q, depth, sa), None => eng.encode_verify_sample(&cb, q, depth + 1, None) }
         cb.commit();
@@ -358,14 +372,16 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
             eng.set_tokens(q + k, &[tok]);
             if forced || reason.is_some() { break; }
         }
-        eng.verify_rollback(&saved, q, depth + 1, k);
-        pending = k;
+        eng.verify_rollback(&rows, q, depth + 1, k);
         q += k;
         sess.n_past = q;
         eng.set_tokens(state, &[thinking as u32, *think_n as u32, ban as u32]);
         if reason.is_none() && stop() { reason = Some("cancel"); }
         // draft j was seen if all before it were accepted
-        for (j, a) in acc_p.iter_mut().enumerate().take((acc + 1).min(depth)) { *a += 0.1 * ((j < acc) as u32 as f64 - *a); }
+        for j in 0..(acc + 1).min(depth) { acc_p[j] += 0.1 * ((j < acc) as u32 as f64 - acc_p[j]); seen[j] += 1; }
+        // a depth hardly tried yet is expected to keep what the one before it keeps
+        for j in 1..7 { if seen[j] < 4 { acc_p[j] = acc_p[j - 1]; } }
+        paused = reason.is_none() && yields();
         by_depth[depth] += 1;
         (n_ds, cycles, ds_toks) = (n_ds + 1, cycles + 1, ds_toks + k);
         if !always && n_ds > 8 && (1..=max_depth).all(|dd| rate(dd, &acc_p, &cost) < 1.0) {
@@ -374,6 +390,12 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
         } else if n_ds == 33 {
             stretch = 16;                        // DSpark is winning: the next loss starts with a short stretch again
         }
+    }
+    if reason.is_none() {
+        // another request's turn. A step in flight can't be: the stretch that pauses launches none
+        *saved = Some(Spec { anchor: eng.token_at(q), thinking, ban, acc_p, seen, use_ds, stretch, n_ds, left });
+        sess.n_past = q;
+        return None;
     }
     // feed the last anchor (the stop token included, as gen_chained does), unless a plain step already did
     match inflight {
@@ -389,7 +411,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, max_depth: usize, tap_lo: usize, tap_hi
         eprintln!("[dspark prof] ctx={q} setup {:.1} ms; {cycles} cycles, {:.2} tokens per cycle, GPU {:.2} ms per cycle; {plain_toks} plain tokens \
                    ({step_ms:.2} ms each, last stretch); {:.1} ms in all; cycles by depth {:?}", t_setup * 1e3, ds_toks as f64 / c, t_gpu / c, t0.elapsed().as_secs_f64() * 1e3, &by_depth[1..=max_depth]);
     }
-    reason.unwrap()
+    reason
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
@@ -477,8 +499,7 @@ struct Conv<'a> {
     sess: Session<'a>,
     live: Vec<u32>,         // tokens whose state it holds, in order
     points: Vec<Point>,     // where `live` can be resumed
-    // the highest position whose tap (DSpark) was written, and the lowest whose tap is this conversation's
-    tap_lo: usize, tap_hi: usize,
+    draft: Option<Rc<DraftCtx>>,     // DSpark: what the drafter has seen of it
     busy: bool,
     used: u64,
 }
@@ -509,6 +530,7 @@ struct Job {
     new_head: Option<Point>,
     started: bool,                           // generation began
     chain: Option<[u32; 4]>,                 // gen_chained's pause: the sampler's state and the next token
+    spec: Option<Spec>,                      // gen_dspark's pause
     logits: Option<Vec<f32>>,                // the CPU loop's pause: the logits to sample from
     pick: Pick,
     gen: usize, think_n: usize, thinking: bool, budget_hit: bool,
@@ -519,7 +541,7 @@ struct Job {
 struct Serve<'a, W: Write> {
     eng: &'a Engine,
     tk: &'a Tokenizer,
-    dspark: Option<Drafter>,
+    dspark: Option<Rc<Drafter>>,
     depth: usize,
     user: u32, think: u32, end: u32,
     cache: Cache,
@@ -538,21 +560,26 @@ struct Serve<'a, W: Write> {
 
 pub fn run(model: &str, ctx: usize, drafter: &str) {
     let eng = Engine::load(model, ctx);
-    let dspark = (!drafter.is_empty()).then(|| Drafter::load(&eng.gpu, drafter));
+    let dspark = (!drafter.is_empty()).then(|| Rc::new(Drafter::load(&eng.gpu, drafter)));
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
-    // taps for the drafter, from each prompt's last 1024 positions (set per request below)
-    if dspark.is_some() { eng.taps_on.set(true); }
+    let draft = dspark.as_ref().map(|d| {
+        eng.taps_begin();
+        let c = Rc::new(DraftCtx::new(&eng));
+        eng.draft_reset(&c, 0);
+        *eng.draft.borrow_mut() = Some((d.clone(), c.clone()));
+        c
+    });
     let tk = Tokenizer::load(&eng.g);
     // The rings reach their full size (one window per slot) now, so a snapshot always has the live layout.
     eng.reserve(EXT.min(ctx - 1), false);
     let cache = Cache::from_env(&eng, model);
-    // the drafter's state and the disk tier belong to one context
-    let lanes = if dspark.is_some() || eng.has_tier() { 1 } else { env("INKSERVE_LANES").unwrap_or(1).clamp(1, 16) };
+    // the disk tier belongs to one context
+    let lanes = if eng.has_tier() { 1 } else { env("INKSERVE_LANES").unwrap_or(1).clamp(1, 16) };
     let mut s = Serve {
-        eng: &eng, tk: &tk, dspark, depth: env("INKSERVE_DSPARK_DEPTH").unwrap_or(3),
+        eng: &eng, tk: &tk, dspark, depth: env("INKSERVE_DSPARK_DEPTH").unwrap_or(7).clamp(1, 7),
         user: special_id(&tk, eng.n_vocab, "<|message_user|>"), think: special_id(&tk, eng.n_vocab, "<|content_thinking|>"),
         end: special_id(&tk, eng.n_vocab, "<|end_message|>"), cache,
-        convs: vec![Conv { kv: None, sess: Session::new(&eng, &tk), live: Vec::new(), points: Vec::new(), tap_lo: 0, tap_hi: 0, busy: false, used: 0 }],
+        convs: vec![Conv { kv: None, sess: Session::new(&eng, &tk), live: Vec::new(), points: Vec::new(), draft, busy: false, used: 0 }],
         active: 0, lanes, clock: 0, inbox: Inbox::open(), waiting: VecDeque::new(), jobs: VecDeque::new(),
         slice: env("INKSERVE_SLICE_MS").map_or(SLICE, |ms| Duration::from_millis(ms as u64)),      // test hook: 0 changes over after every token
         idle: env("INKSERVE_IDLE_S").map_or(IDLE, |s| Duration::from_secs(s as u64)),       // test hook
@@ -629,7 +656,14 @@ impl<'a, W: Write> Serve<'a, W> {
         if i == self.active { return; }
         let kv = self.convs[i].kv.take().expect("an inactive context has its buffers");
         self.convs[self.active].kv = Some(self.eng.swap_kv(kv));
+        self.swap_draft(self.active, i);
         self.active = i;
+    }
+
+    fn swap_draft(&self, from: usize, to: usize) {
+        let (Some(d), Some(a), Some(b)) = (&self.dspark, &self.convs[from].draft, &self.convs[to].draft) else { return };
+        self.eng.draft_swap(a, b);
+        *self.eng.draft.borrow_mut() = Some((d.clone(), b.clone()));
     }
 
     /// Would continuing with `toks` in this context (or, if they start from a parked conversation that reaches `slot` deep, in its
@@ -716,10 +750,12 @@ impl<'a, W: Write> Serve<'a, W> {
         let i = match lane {
             Some(i) => { self.activate(i); i }
             None => {
-                let old = eng.swap_kv(eng.new_kv());
-                self.convs[self.active].kv = Some(old);
+                let (old, prev) = (eng.swap_kv(eng.new_kv()), self.active);
+                self.convs[prev].kv = Some(old);
                 self.active = self.convs.len();
-                self.convs.push(Conv { kv: None, sess: Session::new(eng, tk), live: Vec::new(), points: Vec::new(), tap_lo: 0, tap_hi: 0, busy: false, used: 0 });
+                let draft = self.dspark.as_ref().map(|_| Rc::new(DraftCtx::new(eng)));
+                self.convs.push(Conv { kv: None, sess: Session::new(eng, tk), live: Vec::new(), points: Vec::new(), draft, busy: false, used: 0 });
+                self.swap_draft(prev, self.active);
                 self.active
             }
         };
@@ -740,17 +776,18 @@ impl<'a, W: Write> Serve<'a, W> {
             c.sess = Session::new(eng, tk);
             c.points = l.apply(eng);
             c.sess.n_past = k;
-            (c.tap_lo, c.tap_hi) = (k, k.saturating_sub(1));        // the tap ring holds another conversation's
+            if let Some(x) = &c.draft { x.lo.set(0); x.at(k); }
             (k, "slot")
         } else if whole {
             (in_live, "live")
         } else if in_live > 0 {
             c.points.iter().find(|p| p.n == in_live).unwrap().state.apply(eng);
             c.sess.n_past = in_live;
+            if let Some(x) = &c.draft { x.at(in_live); }
             (in_live, "point")
         } else {
             c.sess = Session::new(eng, tk);
-            (c.tap_lo, c.tap_hi) = (0, 0);
+            if let Some(x) = &c.draft { eng.draft_reset(x, 0); }
             (0, "cold")
         };
         c.points.retain(|p| p.n <= cached);
@@ -758,6 +795,7 @@ impl<'a, W: Write> Serve<'a, W> {
         c.live.extend_from_slice(&toks[..cached]);
         c.busy = true;
         eng.reserve((n + 1).min(eng.max_ctx), true);     // once, not per turn
+        if let Some(x) = &c.draft { x.reserve(eng, n + 64); }
         eng.clear_bad_logits();
         // Restore points: two tokens before the end, where the prompt parts from other conversations, and before the first
         // user message (system prompt and tools, which other conversations share). Prefill results don't depend on where a
@@ -778,13 +816,19 @@ impl<'a, W: Write> Serve<'a, W> {
         let pick = Pick { state: r.seed ^ 0x9E37_79B9_7F4A_7C15 };
         self.jobs.push_front(Job { tag: tag(&r.id), r, conv: i, toks, cached, from,
                                    waited: format!("wait={} why={why} lane={got} lanes={}", wait.as_micros(), self.convs.len()), begun: t0, at: cached, cuts: cuts.into(), new_head: None, started: false,
-                                   chain: None, logits: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
+                                   chain: None, spec: None, logits: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
                                    t_prefill: t0.elapsed(), t_gen: Duration::ZERO, t_pick: 0.0, t_feed: 0.0 });
     }
 
     /// One turn of a request (`j`, not in `jobs` meanwhile). Returns the end reason when it is done.
     fn turn(&mut self, j: &mut Job) -> Option<&'static str> {
         self.activate(j.conv);
+        let end = self.run_turn(j);
+        self.eng.draft_catch_up(self.convs[j.conv].sess.n_past);
+        end
+    }
+
+    fn run_turn(&mut self, j: &mut Job) -> Option<&'static str> {
         if self.inbox.cancelled(&j.r.id) { return Some("cancel"); }
         let t0 = Instant::now();
         if j.at < j.toks.len() {
@@ -806,9 +850,9 @@ impl<'a, W: Write> Serve<'a, W> {
         let (eng, alone) = (self.eng, self.jobs.is_empty());
         let c = &mut self.convs[j.conv];
         let mut left = if alone { usize::MAX } else { QUANTUM };
-        eng.tap_from.set(j.toks.len().saturating_sub(1024));
         while j.at < j.toks.len() && left > 0 {
             let to = j.cuts.front().map_or(j.toks.len(), |c| c.0);
+            eng.draft_local.set(to.saturating_sub(1023));        // the drafter's windows where a point may be taken
             let want = if to - j.at <= left.saturating_add(1) { to - j.at } else { left.max(2) };      // never leaves one token
             let piece = &j.toks[j.at..j.at + want];
             let (inbox, lanes) = (&mut self.inbox, self.lanes);
@@ -818,7 +862,6 @@ impl<'a, W: Write> Serve<'a, W> {
             c.live.extend_from_slice(&piece[..fed]);
             j.at += fed;
             left = left.saturating_sub(fed);
-            c.tap_hi = c.tap_hi.max(j.at - 1);
             if eng.bad_logits() { return Some("error"); }
             if j.cuts.front().is_some_and(|c| c.0 == j.at) {
                 let (n, kind) = j.cuts.pop_front().unwrap();
@@ -850,7 +893,8 @@ impl<'a, W: Write> Serve<'a, W> {
         let mut yields = || lanes > 1 && ((others && t0.elapsed() >= slice) || !inbox.borrow().new.is_empty());
         if let (true, Some(d)) = (gpu, self.dspark.as_ref()) {
             eng.ensure_batch(VERIFY_BATCH);      // the verify pass runs in the batch arena
-            return Some(gen_dspark(eng, d, self.depth, c.tap_lo, c.tap_hi, &mut c.sess, &mut c.live, &j.r, tk, think, end, &mut stop, out, &j.tag, &mut j.gen, &mut j.think_n));
+            let x = c.draft.clone().unwrap();
+            return gen_dspark(eng, d, &x, self.depth, &mut c.sess, &mut c.live, &j.r, tk, think, end, &mut stop, &mut yields, &mut j.spec, out, &j.tag, &mut j.gen, &mut j.think_n);
         }
         if gpu { return gen_chained(eng, c, j, tk, think, end, out, &mut stop, &mut yields); }
         // one step at a time: the logits come back to the CPU for sampling and the budget
@@ -878,6 +922,11 @@ impl<'a, W: Write> Serve<'a, W> {
             feed(eng, &mut c.sess, &[tok]);
             j.t_feed += tf.elapsed().as_secs_f64();
             c.live.push(tok);
+            if c.draft.as_ref().is_some_and(|x| c.sess.n_past >= x.n.get() + 2048) {
+                let lg = eng.logits().to_vec();      // the commit leaves them alone, but read them first
+                eng.draft_catch_up(c.sess.n_past);
+                j.logits = Some(lg);
+            }
             if stop() { return Some("cancel"); }
             if yields() { j.logits = Some(eng.logits().to_vec()); return None; }
         }
@@ -887,7 +936,6 @@ impl<'a, W: Write> Serve<'a, W> {
         let eng = self.eng;
         self.clock += 1;
         let c = &mut self.convs[j.conv];
-        c.tap_hi = c.tap_hi.max(c.sess.n_past.saturating_sub(1));
         c.busy = false;
         c.used = self.clock;
         // also when the step after the last token failed: the reply is fine, the state it left is not
@@ -898,7 +946,7 @@ impl<'a, W: Write> Serve<'a, W> {
             c.sess = Session::new(eng, self.tk);
             c.live.clear();
             c.points.clear();
-            (c.tap_lo, c.tap_hi) = (0, 0);
+            if let Some(x) = &c.draft { eng.draft_reset(x, 0); }
         }
         let dirty = c.points.is_empty();
         if self.prof && j.gen > 0 {

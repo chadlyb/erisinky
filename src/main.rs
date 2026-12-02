@@ -439,7 +439,7 @@ fn tapcheck(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(&o.prompt, true);
     let n = toks.len().min(o.n);
-    eng.taps_on.set(true); eng.tap_from.set(0);
+    eng.taps_begin();
     eng.reset(); eng.set_tokens(0, &toks[..n]);
     let mut q = 0;
     while q < n { let m = (n - q).min(512); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, false, false); cb.commit(); cb.waitUntilCompleted(); q += m; }
@@ -473,7 +473,11 @@ fn tapcheck(o: &Opts) {
 fn dcheck(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
-    let d = engine::Drafter::load(&eng.gpu, &o.reference);
+    let d = std::rc::Rc::new(engine::Drafter::load(&eng.gpu, &o.reference));
+    let dc = std::rc::Rc::new(engine::DraftCtx::new(&eng));
+    dc.reserve(&eng, eng.max_ctx);
+    eng.taps_begin();
+    *eng.draft.borrow_mut() = Some((d.clone(), dc.clone()));
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(&o.prompt, true);
     let depth: usize = std::env::var("INK_DC_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
@@ -493,16 +497,15 @@ fn dcheck(o: &Opts) {
     for p in 64..toks.len() - depth - 2 {
         if p < last + step || !(all || inside[p..=p + depth].iter().all(|&x| x)) { continue; }
         last = p;
-        eng.taps_on.set(true); eng.tap_from.set(p.saturating_sub(1024));
+        eng.taps_on.set(true);
+        eng.draft_reset(&dc, 0);
+        eng.draft_local.set(p.saturating_sub(1023));
         eng.reset(); eng.set_tokens(0, &toks);
         let mut q = 0;
-        while q < p { let m = (p - q).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, false, false); cb.commit(); cb.waitUntilCompleted(); q += m; }
+        while q < p { let m = (p - q).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, false, false); eng.encode_draft_fill(&cb, q, m); cb.commit(); cb.waitUntilCompleted(); q += m; }
         eng.taps_on.set(false);
-        eng.draft_reset();
-        let c0 = p.saturating_sub(1023);
         let cb = eng.gpu.cmd();
-        eng.encode_draft_commit(&d, &cb, c0, p - c0);
-        eng.encode_draft(&d, &cb, p, depth, None);
+        eng.encode_draft(&d, &dc, &cb, p, depth, None);
         cb.commit(); cb.waitUntilCompleted();
         let props: Vec<u32> = (0..depth).map(|i| eng.token_at(p + 1 + i)).collect();
         let cb = eng.gpu.cmd(); eng.encode_verify(&cb, p, depth + 1); cb.commit(); cb.waitUntilCompleted();
@@ -530,7 +533,11 @@ fn dcheck(o: &Opts) {
 fn spectest(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
-    let d = engine::Drafter::load(&eng.gpu, &o.reference);
+    let d = std::rc::Rc::new(engine::Drafter::load(&eng.gpu, &o.reference));
+    let dc = std::rc::Rc::new(engine::DraftCtx::new(&eng));
+    dc.reserve(&eng, eng.max_ctx);
+    eng.taps_begin();
+    *eng.draft.borrow_mut() = Some((d.clone(), dc.clone()));
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
@@ -540,9 +547,11 @@ fn spectest(o: &Opts) {
         think: u32::MAX, end: u32::MAX, budget: 0, state: eng.max_ctx as u32, temp: o.temp, softcap: eng.softcap, ..Default::default() });
     let prefill = |taps: bool| {
         eng.reset(); eng.set_tokens(0, &toks); eng.set_tokens(eng.max_ctx, &[0, 0, 0]);
-        eng.taps_on.set(taps); eng.tap_from.set(np.saturating_sub(1024));
+        eng.taps_on.set(taps);
+        eng.draft_reset(&dc, 0);
+        eng.draft_local.set(np.saturating_sub(1023));
         let mut q = 0;
-        while q < np { let m = (np - q).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, true, false); cb.commit(); cb.waitUntilCompleted(); q += m; }
+        while q < np { let m = (np - q).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, true, false); if taps { eng.encode_draft_fill(&cb, q, m); } cb.commit(); cb.waitUntilCompleted(); q += m; }
         eng.samp.set(samp);
         let cb = eng.gpu.cmd(); eng.encode_sample(&cb, np - 1); cb.commit(); cb.waitUntilCompleted();
     };
@@ -557,9 +566,7 @@ fn spectest(o: &Opts) {
     eng.samp.set(None);
     // B: speculative
     prefill(true);
-    eng.draft_reset();
-    let c0 = np.saturating_sub(1023);
-    let cb = eng.gpu.cmd(); eng.encode_draft_commit(&d, &cb, c0, np - c0); cb.commit(); cb.waitUntilCompleted();
+    eng.draft_local.set(0);
     eng.samp.set(None);
     let t0 = std::time::Instant::now();
     let (mut q, mut out, mut cycles, mut pending) = (np, vec![eng.token_at(np)], 0usize, 0usize);
@@ -572,8 +579,8 @@ fn spectest(o: &Opts) {
         let saved = eng.swa_save(q, depth + 1);
         c_save += tc.elapsed().as_secs_f64() * 1e3;
         let cb = eng.gpu.cmd();
-        if pending > 0 { eng.encode_draft_commit(&d, &cb, q - pending, pending); }
-        eng.encode_draft(&d, &cb, q, depth, samp);
+        if pending > 0 { eng.encode_draft_commit(&d, &dc, &cb, q - pending, pending); }
+        eng.encode_draft(&d, &dc, &cb, q, depth, samp);
         if split { cb.commit(); cb.waitUntilCompleted(); g_draft += gpu_ms(&cb); }
         let cb2 = if split { eng.gpu.cmd() } else { cb.clone() };
         eng.encode_verify(&cb2, q, depth + 1);

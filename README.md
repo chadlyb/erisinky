@@ -12,7 +12,7 @@ prefill fix), plus my changes:
 - **tuned decode kernels and sampling on the GPU:** served decode at 89 / 79 / 63 tok/s at ~1K / 11K / 35K context on an
   M5 Max
 - **`inkling serve`** with a prefix cache, and [inkserve](inkserve/README.md), an OpenAI-style server for agent harnesses
-- **DSpark speculative decoding**, opt-in: exact, but only ~3% faster on agent text
+- **DSpark speculative decoding**, opt-in: exact, 1.28× faster on agent text
 
 [MYCHANGES.md](MYCHANGES.md) has the summary, the numbers and experiments, and the details, including how to build.
 

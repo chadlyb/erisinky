@@ -1892,15 +1892,16 @@ kernel void k_layout_sg(device float * A [[buffer(2)]], constant uint & out_off 
 }
 
 // ---- DSpark taps (inkserve, DSPARK.md): the target features the drafter reads, per position, into a ring of 1024
-// positions x 4 features x E floats at ring_off (row = position % 1024). Rows below `from` are skipped. Source: n rows
+// positions x 4 features x E halves in their own buffer (row = position % TAPR). Rows below `from` are skipped. Source: n rows
 // of E values from src_off (f32, or half if src_half). grid (E / 256, n), 256 threads.
-struct TapArgs { uint src_off, src_half, n, pos0, from, feat, ring_off, pad; };
-kernel void k_tapcopy(device float * A [[buffer(2)]], constant TapArgs & a [[buffer(5)]],
+#define TAPR 4096
+struct TapArgs { uint src_off, src_half, n, pos0, from, feat, pad0, pad1; };
+kernel void k_tapcopy(device float * A [[buffer(2)]], constant TapArgs & a [[buffer(5)]], device half * TP [[buffer(8)]],
                       uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint r = tgp.y, pos = a.pos0 + r, c = tgp.x * 256 + tid;
     if (pos < a.from || c >= E) return;
     const float v = a.src_half ? float(((device const half *) (A + a.src_off))[(ulong) r * E + c]) : A[a.src_off + (ulong) r * E + c];
-    A[a.ring_off + ((ulong) (pos % 1024) * 4 + a.feat) * E + c] = v;
+    TP[((ulong) (pos % TAPR) * 4 + a.feat) * E + c] = half(v);
 }
 
 // ======================= DSpark drafter (inkserve, DSPARK.md → Drafter spec) =======================
@@ -1912,17 +1913,18 @@ kernel void k_tapcopy(device float * A [[buffer(2)]], constant TapArgs & a [[buf
 #define DKV_HEADS 8
 #define DROPE_LOG2 19.931568569324174f     // log2(1e6), the RoPE base
 
-// tap mix for n <= 8 new positions: rows of draft layer l (l < 3) as half to mix[l][r][E]; l = 3 (the Markov head)
+// tap mix for n <= DCB new positions: rows of draft layer l (l < 3) as half to mix[l][r][E]; l = 3 (the Markov head)
 // only for the newest position, as f32 to rows_off. grid (n, 4), 256 threads.
 struct DCtxArgs { uint taps_off, alpha_off, n, pos0, mix_off, rows_off, norm0, norm1, norm2, norm3; float eps; uint pad; };
-kernel void k_dctx_mix(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant DCtxArgs & a [[buffer(5)]],
+#define DCB 256
+kernel void k_dctx_mix(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant DCtxArgs & a [[buffer(5)]], device const half * TP [[buffer(8)]],
                        uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
     const uint r = tgp.x, l = tgp.y, pos = a.pos0 + r;
     if (l == 3 && r != a.n - 1) return;
     device const float * al = (device const float *) (W + a.alpha_off) + l * 4;
-    device const float * tp = A + a.taps_off + (ulong) (pos % 1024) * 4 * E;
+    device const half * tp = TP + (ulong) (pos % TAPR) * 4 * E;
     float m[E / 256]; float ss = 0;
     for (int i = 0; i < E / 256; i++) {
         const uint c = tid + 256 * i;
@@ -1936,7 +1938,7 @@ kernel void k_dctx_mix(device const uchar * W [[buffer(0)]], device float * A [[
     for (int i = 0; i < E / 256; i++) {
         const uint c = tid + 256 * i;
         const float v = m[i] * inv * nw[c];
-        if (l < 3) ((device half *) (A + a.mix_off))[((ulong) l * 8 + r) * E + c] = half(v);
+        if (l < 3) ((device half *) (A + a.mix_off))[((ulong) l * DCB + r) * E + c] = half(v);
         else A[a.rows_off + c] = v;
     }
 }
@@ -2016,6 +2018,66 @@ kernel void k_dqk(device const uchar * W [[buffer(0)]], device float * A [[buffe
     float v = drms128(p[tid], sh, sg, lane, a.eps) * ((device const float *) (W + (isq ? a.qn_off : a.kn_off)))[tid];
     v = drope(v, hv, tid, float(a.n + r));
     p[tid] = v;
+}
+
+struct DAttnGArgs { uint q_off, kb_off, vb_off, n, out_off, lo, cap, pad1; };
+// the global layer's context: k_dctx_fin into plain buffers, [8 heads][positions][128]
+kernel void k_dctx_fing(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant DFinArgs & a [[buffer(5)]],
+                        device half * GK [[buffer(8)]], device half * GV [[buffer(9)]],
+                        uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sh[32]; threadgroup float hv[128];
+    const uint r = tgp.x, h = tgp.y, pos = a.pos0 + r;
+    float k = A[a.kc_off + r * (DKV_HEADS * 128) + h * 128 + tid];
+    k = drms128(k, sh, sg, lane, a.eps) * ((device const float *) (W + a.knorm_off))[tid];
+    k = drope(k, hv, tid, float(pos));
+    const ulong at = ((ulong) h * a.pad0 + pos) * 128 + tid;        // pad0: the positions a head has room for
+    GK[at] = half(k);
+    GV[at] = half(A[a.vc_off + r * (DKV_HEADS * 128) + h * 128 + tid]);
+}
+// block attention over the context positions [lo, n) and the 8 block keys, all 8 rows together; partials for k_dattngc.
+// grid (24, 32), 64 threads (2 simdgroups = 2 partials).
+kernel void k_dattng(device const float * A [[buffer(2)]], constant DAttnGArgs & a [[buffer(5)]],
+                     device const half * GK [[buffer(8)]], device const half * GV [[buffer(9)]], device float * PT [[buffer(10)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = tgp.x, g = h / 3, sp = tgp.y * 2 + sg;
+    float4 q[8], o[8]; float m[8], l[8];
+    for (int r = 0; r < 8; r++) {
+        device const float * p = A + a.q_off + r * (DQ_HEADS * 128) + h * 128 + lane * 4;
+        q[r] = float4(p[0], p[1], p[2], p[3]) * 0.08838834764831845f;
+        o[r] = 0; m[r] = -INFINITY; l[r] = 0;
+    }
+    const uint nc = a.n - a.lo;
+    for (uint j = sp; j < nc + 8; j += 64) {
+        float4 k, v;
+        if (j < nc) {
+            const ulong at = ((ulong) g * a.cap + a.lo + j) * 128 + lane * 4;
+            k = float4(*(device const half4 *) (GK + at)); v = float4(*(device const half4 *) (GV + at));
+        } else {
+            const uint at = (j - nc) * (DKV_HEADS * 128) + g * 128 + lane * 4;
+            device const float * kp = A + a.kb_off + at; device const float * vp = A + a.vb_off + at;
+            k = float4(kp[0], kp[1], kp[2], kp[3]); v = float4(vp[0], vp[1], vp[2], vp[3]);
+        }
+        for (int r = 0; r < 8; r++) {
+            const float s = simd_sum(dot(q[r], k));
+            if (s > m[r]) { const float c = l[r] > 0 ? exp(m[r] - s) : 0.0f; o[r] = o[r] * c + v; l[r] = l[r] * c + 1; m[r] = s; }
+            else { const float p = exp(s - m[r]); o[r] += p * v; l[r] += p; }
+        }
+    }
+    for (int r = 0; r < 8; r++) {
+        device float * p = PT + ((ulong) (r * DQ_HEADS + h) * 64 + sp) * 130;
+        for (int c = 0; c < 4; c++) p[lane * 4 + c] = o[r][c];
+        if (lane == 0) { p[128] = m[r]; p[129] = l[r]; }
+    }
+}
+kernel void k_dattngc(device float * A [[buffer(2)]], constant DAttnGArgs & a [[buffer(5)]], device const float * PT [[buffer(10)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint h = tgp.x, r = tgp.y;
+    device const float * p = PT + (ulong) (r * DQ_HEADS + h) * 64 * 130;
+    float mx = -INFINITY, o = 0, l = 0;
+    for (int i = 0; i < 64; i++) mx = max(mx, p[i * 130 + 128]);
+    for (int i = 0; i < 64; i++) { const float m = p[i * 130 + 128]; if (m == -INFINITY) continue; const float c = exp(m - mx); o += c * p[i * 130 + tid]; l += c * p[i * 130 + 129]; }
+    ((device half *) (A + a.out_off))[r * (DQ_HEADS * 128) + h * 128 + tid] = half(o / l);
 }
 
 // block attention: query (row r, head h) over the context ring (positions in [n - 1023, n)) and the 8 block keys, both

@@ -13,6 +13,7 @@ import threading
 import time
 
 BIN, MODEL = sys.argv[1], sys.argv[2]
+REF = ["--ref", os.environ["INKSERVE_TEST_REF"]] if os.environ.get("INKSERVE_TEST_REF") else []      # run with DSpark
 TEXT = re.sub(r"<\|", "< |", open(sys.argv[3], errors="replace").read())
 fails = 0
 
@@ -27,7 +28,7 @@ class Engine:
     def __init__(self, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith("INK")}
         e.update(env)
-        self.p = subprocess.Popen([BIN, "serve", "-m", MODEL, "-c", "65536"], stdin=subprocess.PIPE,
+        self.p = subprocess.Popen([BIN, "serve", "-m", MODEL, "-c", "65536"] + REF, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
         self.lanes = int(dict(x.split("=") for x in self.p.stdout.readline().decode().split()[1:])["lanes"])
         self.q, self.n, self.order, self.err = {}, 0, [], b""
