@@ -47,7 +47,7 @@ Not reviewed: [Hellblazer/erisinky](https://github.com/Hellblazer/erisinky), [ja
 
   - Coding prompts only: 0–0.07× more. Unrelated rows read 14.8 / 26 / 44 distinct experts per layer for 2 / 4 / 8 rows; consecutive tokens of one text 12.5 / 19 / 29.
   - Attention costs each row as much as it costs a plain step, so the gain shrinks as contexts grow.
-  - Reserve: `k_moe_routeT` groups its rows one by one and takes most of ~1 ms per pass at 4 rows, ~3 at 8 (top-k included). Removing most of that and reading experts at a plain step's rate would give roughly 1.7× at 4 rows and 19K (*estimate*).
+  - Reserve: reading experts at a plain step's rate would give roughly 1.7× at 4 rows and 19K (*estimate*). The grouping `k_moe_routeT` did on one thread (0.8 ms per pass at 4 rows, 1.9 at 8) is parallel since 2026-12-01 (0.2–0.3 ms with the top-k); the table above predates that.
   - Decoding is 97–98% of the server's work in the logs of four sequential runs (2026-11-22/23: 18,869 s decode, 567 s prefill, 86–94% of prompt tokens cached), so agents that always decode together would finish their GPU work at most ~35% sooner with four, ~19% with two (19K column). Real agents overlap less, and those runs had one request at a time, so they say nothing about overlap. Worth it only if several really decode at once: check real traffic first.
 - **Finish equal work in order.** Lanes make agents with equal work finish each turn 8–12% later. Letting a request run longer once it has started (fewer, longer turns, or shortest first) would give some of that back.
 - **Better eviction than LRU.** Agents taking turns is LRU's worst case: 16 agents at 8 GB reuse 32% of their prompts, at 16 GB 73% (*ours*). Evict by what is cheapest to rebuild, or keep shared openings longest.

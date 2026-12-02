@@ -199,7 +199,8 @@ pub const TAPR: usize = 4096;
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeTArgs { sel_off: u32, n: u32, list_off: u32, xh_off: u32, acth_off: u32, out_off: u32,
                   gu_lo: u32, gu_hi: u32, gu_eb: u32, gu_rb: u32, gu_type: u32, gu_gs_lo: u32, gu_gs_hi: u32,
-                  dn_lo: u32, dn_hi: u32, dn_eb: u32, dn_rb: u32, dn_type: u32, dn_gs_lo: u32, dn_gs_hi: u32, beta: f32, lbeta: f32, pad: [u32; 2] }
+                  dn_lo: u32, dn_hi: u32, dn_eb: u32, dn_rb: u32, dn_type: u32, dn_gs_lo: u32, dn_gs_hi: u32, beta: f32, lbeta: f32,
+                  logits_off: u32, bias_off: u32, wscale: f32, pad: [u32; 3] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1736,6 +1737,11 @@ impl Engine {
     fn moe_sg(base: &str, ty: u32, situ: bool) -> String {
         match ty { T_Q4_K | T_Q8_0 | T_Q5_0 | T_NV4 | T_MX8 if std::env::var_os("INK_GENERIC_MOE").is_none() => format!("{base}_{ty}_{}", situ as u32), _ => base.to_string() }
     }
+    /// whether a batched pass of `n` tokens takes the small-T MoE kernels, whose k_moe_routeT also does the top-k
+    fn moet(&self, l: &Layer, b: BArena, n: usize) -> bool {
+        self.verify.get() && self.hgemm && (2..=8).contains(&n) && matches!(l.gu.ty, T_NV4 | T_MX8) && matches!(l.dn.ty, T_NV4 | T_MX8)
+            && b.cap * TOPK >= 1 + 64 + 64 * 8 + 64 && std::env::var("INK_NO_MOET").is_err()
+    }
     fn moe_ffn(&self, e: &Enc, l: &Layer, b: BArena, t: usize, ts: usize, x: u32) {
         let n = t - ts;
         let nn_ = n as u32;
@@ -1743,15 +1749,14 @@ impl Engine {
         let es = E as u32;
         let sh = |off: u32, dim: usize| off + (ts * dim) as u32;
         // small T (a speculative verify, DSPARK.md): each union expert read once, in the decode kernels' layout
-        let moet = self.verify.get() && self.hgemm && (2..=8).contains(&n) && matches!(l.gu.ty, T_NV4 | T_MX8) && matches!(l.dn.ty, T_NV4 | T_MX8)
-            && b.cap * TOPK >= 1 + 64 + 64 * 8 + 64 && std::env::var("INK_NO_MOET").is_err();
-        if moet {
+        if self.moet(l, b, n) {
             let mt = MoeTArgs { sel_off: b.sel, n: nn_, list_off: b.perm, xh_off: sh(b.fh, E / 2), acth_off: b.acth, out_off: sh(b.ffn_y, E),
                 gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_eb: l.gu.expert_bytes as u32, gu_rb: l.gu.row_bytes, gu_type: l.gu.ty,
                 gu_gs_lo: l.gu.gs as u32, gu_gs_hi: (l.gu.gs >> 32) as u32,
                 dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_eb: l.dn.expert_bytes as u32, dn_rb: l.dn.row_bytes, dn_type: l.dn.ty,
-                dn_gs_lo: l.dn.gs as u32, dn_gs_hi: (l.dn.gs >> 32) as u32, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2] };
-            self.go(e, C_TOPK, "k_moe_routeT", &mt, (1, 1, 1), 64);
+                dn_gs_lo: l.dn.gs as u32, dn_gs_hi: (l.dn.gs >> 32) as u32, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                logits_off: b.rlog, bias_off: l.exp_bias, wscale: self.wscale, pad: [0; 3] };
+            self.go(e, C_TOPK, "k_moe_routeT", &mt, (1, 1, 1), 256);
             self.go(e, C_GU, &format!("k_moe_guT{n}"), &mt, (FF / 4, n * TOPK, 1), 128);
             self.go(e, C_DOWN, &format!("k_moe_downT{n}"), &mt, (E / 8, 1, 1), 64 * DNT_KS);
         } else {
@@ -2652,7 +2657,7 @@ impl Engine {
         if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
-        self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
+        if !self.moet(l, b, n) { self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32); }
         self.moe_ffn(e, l, b, t, ts, x);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);

@@ -354,7 +354,7 @@ With logits for every position:
 **Left on the verify path** (worth ~2–3 ms at T = 4 together):
 
 - **Expert down:** ~6 ms net, against ~4.2 at decode efficiency. Sharing an expert across tokens costs ~1.6 activation loads and dots per weight block. 4 rows per simdgroup is the best of 2 / 4 / 8; more needs a different design.
-- **`k_moe_routeT`:** ~0.5 ms of fixed dispatch cost per pass.
+- ~~**`k_moe_routeT`:** ~0.5 ms of fixed dispatch cost per pass.~~ Done (2026-12-01): it grouped the assignments on one thread, 0.4 / 0.8 / 1.9 ms per pass at T = 2 / 4 / 8. Now 64 threads group them, in the same order, and it also does the top-k (one dispatch less per layer): 0.17 / 0.22 / 0.29 ms with the top-k. Verify pass at ~2K context: 17.28 / 23.80 / 41.34 ms → 17.09 / 23.15 / 39.46 ms at T = 2 / 4 / 8 (−1.1 / −2.7 / −4.5%). On the 59 agent turns: 98.7 → 100.5 tok/s with DSpark (+1.9%, every task +1.5–2.7%), every reply unchanged to the token.
 - **Remaining overhead:** the mixes, kvprep and the post kernels (~2 ms above their decode cost).
 
 ## Order of work
