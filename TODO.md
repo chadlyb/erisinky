@@ -30,6 +30,9 @@ Exact speed work (replies stay bit-identical), in order:
 - **More decode speed for the 8-bit file.** The decode kernels are tuned (NATIVE.md → Decode layout): `native-q8rest-o6` decodes 6–8% below Q4_K_M. Beyond the fusions above:
   - the NV4 down projection reaches only ~370 GB/s
   - try a 32-lanes-per-superblock `dot_q4k` (it has the same ragged tail at K = 2304). Lookup tables for FP4 lost elsewhere (IDEAS.md → Ruled out)
+- **Prefill ideas from chrispatil's tuning patches** (IDEAS.md; prefill only, so decode tok/s doesn't change):
+  1. An 8-row MoE tile for experts with 1–8 tokens, so they don't run half-empty 16-row tiles (their patches 0020, 0035/0036: +3–4%). Here that's `k_moe_sg` in `src/prefill.metal`, about 1–2 days. First measure how many rows we actually waste.
+  2. Cheaper dequant via lookup tables (their patches 0028/0030): about +1%.
 - **Drift past 3K tokens** for `native-q8rest-o6`. It needs a reference tool with a larger context; erisinky's README tests only to ~16K.
 
 ## Later
