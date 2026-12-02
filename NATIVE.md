@@ -74,7 +74,7 @@ Measured on an M5 Max (decode step at position 1200, erisinky's `prof`; raw: `no
 | q/k/v/gate/rel (Q8_0) | 2.07 ms | 2.00 ms |
 | full step | 11.64 ms | 11.15 ms |
 
-What didn't help: more rows per simdgroup (4 instead of 2, in both the matvec and down), and the cheaper decode alone, without the new layout. Q8_0 in the matvec was already near the bandwidth limit; most of its remaining cost is a fixed ~4 µs per dispatch [estimate from two dispatch sizes].
+What didn't help: more rows per simdgroup (4 instead of 2, in both the matvec and down), and the cheaper decode alone, without the new layout. Q8_0 in the matvec was already near the bandwidth limit; most of its remaining cost is a fixed ~4 µs per dispatch [estimate from two dispatch sizes]. (Not dispatch overhead: an empty dispatch with its barrier costs ~0.1 µs, measured 2026-12-01; it is the kernel's own ramp and latency.)
 
 ## Beyond the experts: Q8_0 attention, embedding and output head
 
