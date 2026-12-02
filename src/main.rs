@@ -396,6 +396,7 @@ fn prof_verify(o: &Opts) {
     let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     let step: usize = std::env::var("INK_PV_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
     for t in [2usize, 4, 8] {
+        if std::env::var_os("INK_PV_FAST").is_some() { break; }
         let (mut agree, mut n, mut kl_sum, mut worst, mut wpos) = (0usize, 0usize, 0f64, 0f64, 0usize);
         for start in (300..toks.len().saturating_sub(t + 1)).step_by(step) {
             fill(start);
@@ -418,6 +419,11 @@ fn prof_verify(o: &Opts) {
     // where a verify pass spends its time: each class alone (as prof_pf), minus the empty pass
     fill(p0);
     let pfs = |t: usize, skip: u32| { eng.skip.set(skip); let r = ver(p0, t); eng.skip.set(0); r };
+    for t in [2usize, 4, 8] {
+        let empty = med((0..7).map(|_| pfs(t, u32::MAX)).collect());
+        let topk = med((0..7).map(|_| pfs(t, !(1u32 << 21))).collect()) - empty;
+        println!("T={t}: top-k and expert grouping {topk:.2} ms (empty pass {empty:.2})");
+    }
     for t in [4usize] {
         let empty = med((0..3).map(|_| pfs(t, u32::MAX)).collect());
         println!("T={t}: classes alone (ms; empty pass {empty:.2})");

@@ -262,13 +262,11 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
 
 // ---- top-k per token (grid T, 32 threads) -> sel[t][16] = ids (as float) + weights
 struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };
-kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant TopkBArgs & a [[buffer(5)]],
-                     uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    device const float * lg = A + a.logits_off + t * NEXP;
-    device const float * bias = (device const float *) (PB + a.bias_off);
+// one token's top-k experts from its router logits (one simdgroup): lane k < TOPK gets the k-th choice and its weight
+inline void topk_row(device const float * lg, device const float * bias, ushort lane, float wscale, thread int & myid, thread float & w) {
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
-    float wsum = 0, myw = 0; int myid = 0;
+    float wsum = 0, myw = 0; myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
         for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
@@ -279,9 +277,15 @@ kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[b
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
+    w = myw / (wsum + 1e-20f) * wscale;
+}
+kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant TopkBArgs & a [[buffer(5)]],
+                     uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    int myid; float w;
+    topk_row(A + a.logits_off + t * NEXP, (device const float *) (PB + a.bias_off), lane, a.wscale, myid, w);
     if (lane < TOPK) {
         A[a.sel_off + t * 16 + lane] = (float) myid;
-        A[a.sel_off + t * 16 + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        A[a.sel_off + t * 16 + TOPK + lane] = w;
     }
 }
 
@@ -1594,33 +1598,47 @@ MVT_INST(2) MVT_INST(3) MVT_INST(4) MVT_INST(5) MVT_INST(6) MVT_INST(7) MVT_INST
 #define MOET_NONE 0xFFFFFFFFu
 struct MoeTArgs { uint sel_off, n, list_off, xh_off, acth_off, out_off;
                   uint gu_lo, gu_hi, gu_eb, gu_rb, gu_type, gu_gs_lo, gu_gs_hi;
-                  uint dn_lo, dn_hi, dn_eb, dn_rb, dn_type, dn_gs_lo, dn_gs_hi; float beta, lbeta; uint pad0, pad1; };
+                  uint dn_lo, dn_hi, dn_eb, dn_rb, dn_type, dn_gs_lo, dn_gs_hi; float beta, lbeta;
+                  uint logits_off, bias_off; float wscale; uint pad0, pad1, pad2; };
 // list layout (u32 at list_off): [0] U, [1 + u] expert, [65 + 8u + j] assignment t * TOPK + k, [577 + u] count.
-// 64 threads; the dedupe runs on one thread in threadgroup memory (n * TOPK <= 64 assignments), then all threads write.
-kernel void k_moe_routeT(device float * A [[buffer(2)]], constant MoeTArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint ids[64], ue[64], uc[64], ua[64 * 8];
-    threadgroup uint nU;
+// 256 threads. First the top-k (as k_topk_b, to sel_off): simdgroup t < n takes token t. Then the grouping, one
+// thread per assignment (n * TOPK <= 64). The union is in order of first choice and each expert's assignments in
+// increasing order: each thread finds its expert's first assignment and its own rank among them by scanning the
+// earlier ones, and a prefix sum over the first assignments numbers the union.
+kernel void k_moe_routeT(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MoeTArgs & a [[buffer(5)]],
+                         ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint ids[64], slot[64], cnt[64];
+    threadgroup uint half0, nU;
     const uint N = a.n * TOPK;
-    if (tid < N) ids[tid] = (uint) A[a.sel_off + (tid / TOPK) * 16 + (tid % TOPK)];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint U = 0;
-        for (uint i = 0; i < N; i++) {
-            const uint e = ids[i];
-            uint u = 0;
-            while (u < U && ue[u] != e) u++;
-            if (u == U) { ue[U] = e; uc[U] = 0; U++; }
-            ua[u * 8 + uc[u]] = i;                      // a token picks an expert at most once, so uc[u] < n <= 8
-            uc[u]++;
+    if (sg < a.n) {
+        int myid; float w;
+        topk_row(A + a.logits_off + sg * NEXP, (device const float *) (PB + a.bias_off), lane, a.wscale, myid, w);
+        if (lane < TOPK) {
+            A[a.sel_off + sg * 16 + lane] = (float) myid;
+            A[a.sel_off + sg * 16 + TOPK + lane] = w;
+            ids[sg * TOPK + lane] = (uint) myid;
         }
-        nU = U;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = tid < N ? ids[tid] : MOET_NONE;
+    uint f = tid, r = 0;
+    if (tid < N) for (uint j = 0; j < tid; j++) if (ids[j] == e) { f = r == 0 ? j : f; r++; }
+    const bool first = tid < N && r == 0;
+    uint c = 0;
+    if (first) for (uint j = tid; j < N; j++) c += ids[j] == e;
+    const uint pre = simd_prefix_exclusive_sum(first ? 1u : 0u);
+    if (sg == 0 && lane == 31) half0 = pre + first;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint u0 = pre + (sg == 1 ? half0 : 0);
+    if (sg == 1 && lane == 31) nU = u0 + first;
+    if (first) { slot[tid] = u0; cnt[u0] = c; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * P = (device uint *) (A + a.list_off);
     const uint U = nU;
     if (tid == 0) P[0] = U;
-    if (tid < U) { P[1 + tid] = ue[tid]; P[577 + tid] = uc[tid]; }
-    for (uint i = tid; i < U * 8; i += 64) P[65 + i] = (i % 8) < uc[i / 8] ? ua[i] : MOET_NONE;
+    if (first) { P[1 + u0] = e; P[577 + u0] = c; }
+    if (tid < N) P[65 + slot[f] * 8 + r] = tid;          // a token picks an expert at most once, so r < n <= 8
+    for (uint i = tid; i < U * 8; i += 256) if ((i % 8) >= cnt[i / 8]) P[65 + i] = MOET_NONE;
 }
 // grid (FF / 4, n * TOPK): threadgroup y = union slot u, simdgroup = gate row i and up row i
 template <int NT>
