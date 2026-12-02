@@ -50,6 +50,7 @@ inkserve -listen 127.0.0.1:8045 -engine ~/erisinky-eval/src/target/release/inkli
 | `-effort` | `high` | default reasoning effort |
 | `-budget` | 8192 | default thinking budget in tokens (0: no limit) |
 | `-temperature`, `-top-p`, `-top-k` | 1.0, 1.0, 0 | default sampling (the model's own defaults). With top-p or top-k set, sampling moves to the CPU, ~1 ms per token slower (ARCHITECTURE.md → Sampling) |
+| `-min-p` | 0.05 | default min-p: tokens less likely than this share of the most likely one are never drawn (0: off). It stays on the GPU and in DSpark. Why it's on: see Tool calls below |
 | `-max-tokens` | 0 | default reply limit (0: up to the end of the context) |
 | `-dspark` | off | path to `Inkling-2-Mini-dspark.gguf`: speculative decoding with the drafter. It's exact in distribution, and 1.28× faster on agent replies (1.13–1.44× by task; DSPARK.md → The global layer). It applies to the default sampling path (no top-k / top-p), and costs 4 KiB of memory per token of context |
 | `-lanes` | 4 | conversations that can run at the same time, taking turns (ARCHITECTURE.md → Lanes). Each holds its K/V in memory (32 KiB per token, plus up to 160 MiB), on top of `-cache-gb`. 1: one request after the other |
@@ -61,10 +62,17 @@ Per request, it reads:
 - `reasoning_effort`, or `chat_template_kwargs.reasoning_effort`. `none` doesn't turn thinking off: the model still thinks, about as long as at `low` (its model card says so)
 - `thinking_budget` (omlx's name) or `thinking_budget_tokens` (LM Studio's name). `1` turns thinking off in effect: one thinking token, then the answer or tool call. `0` means no limit
 - `max_tokens` or `max_completion_tokens`
-- `temperature`, `top_p`, `top_k`, `seed` and `stop`
+- `temperature`, `top_p`, `top_k`, `min_p`, `seed` and `stop`
 - `tools`, plus `tool_choice` of `auto` or `none`
 
 It has no authentication, so keep it on loopback behind m5relay. Images and audio are rejected.
+
+### Tool calls
+
+At temperature 1, ~1 in 10 tool calls came out broken (2026-12-01; 60 seeds of one short agent prompt at `low` effort, 4–10 broken by path). The cause is the model, not the engine: right after `{"name":"read_file"`, where `,` belongs, it puts only 76–89% on the comma and ~10% on a long tail of junk tokens (`嗜`, `쎇`, `𣊁`, ...), each ~1e-6 but many. llama.cpp with the Q8_0 file gives the same distribution. Three fixes, together 0 broken of 60 by both paths:
+- `-min-p 0.05` cuts that tail (10 → 4 of 60 on the GPU path).
+- `<|endoftext|>` (a pretraining separator, ~1% there) is never drawn; after it the model wrote unrelated documents.
+- A call whose envelope is damaged right after the name (`{"name":"read_file"args":{...}}`, a lost comma) is repaired when the text starts with the header's tool name and a complete JSON object follows; the log notes it. Other damage still goes to the client as text, with a warning in the log.
 
 ### The log
 
@@ -83,8 +91,8 @@ One line per request, on stderr, with no prompt or reply text. After the time:
 | `lane`, `lanes` | `own`: its conversation's. `empty`: an unused one. `new`: a new one. `taken`: another conversation's. And how many there were |
 | `from` | what it continued from: `live`, a `point` in its lane, a parked `slot`, or `cold` |
 | `free` | the Mac's free memory at its end, in percent |
-| `temp`, `top_p`, `top_k` | its sampling. With top-p below 1 or top-k set, it ran on the CPU |
-| `end` | `stop`, `length`, `cancel`, `context`, or an error |
+| `temp`, `top_p`, `top_k`, `min_p` | its sampling. With top-p below 1 or top-k set, it ran on the CPU |
+| `end` | `stop`, `length`, `cancel` (the client went away), `context`, or an error |
 
 `-` (or 0): not known, because it ended first. A request that never started has no `lane` or `from`, and its `wait` is only in `total`.
 

@@ -29,6 +29,8 @@ func main() {
 	temp := flag.Float64("temperature", 1.0, "default temperature")
 	topP := flag.Float64("top-p", 1.0, "default top-p")
 	topK := flag.Int("top-k", 0, "default top-k (0: off)")
+	minP := flag.Float64("min-p", 0.05, "default min-p: leave out tokens below this share of the most likely one's probability (0: off). "+
+		"Without it, ~1 in 10 tool calls at temperature 1 drew a stray token from the model's long tail")
 	maxTokens := flag.Int("max-tokens", 0, "default reply limit in tokens (0: up to the end of the context)")
 	dspark := flag.String("dspark", "", "DSpark drafter GGUF: speculative decoding, 1.2-1.8x faster on agent replies (off when empty)")
 	cacheGB := flag.Float64("cache-gb", 4, "memory for parked conversations and shared openings, in GiB (0: keep only the live conversation)")
@@ -65,7 +67,7 @@ func main() {
 	logger.Printf("engine ready: context %d, vocabulary %d, lanes %d", eng.Ctx, eng.Vocab, eng.Lanes)
 
 	srv := &Server{Model: *name, Engine: eng, Log: logger, Defaults: Defaults{
-		Effort: eff, Budget: *budget, Temperature: *temp, TopP: *topP, TopK: *topK, MaxTokens: *maxTokens}}
+		Effort: eff, Budget: *budget, Temperature: *temp, TopP: *topP, TopK: *topK, MinP: *minP, MaxTokens: *maxTokens}}
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	sig := make(chan os.Signal, 1)

@@ -20,7 +20,7 @@
 //!     If the GPU then refuses even a trivial command, the engine exits with status 1)
 //!   `F MESSAGE` for a malformed request
 //!
-//! Request keys: id (a word, for requests that overlap), max (new tokens), temp, top_p, top_k (0 = off), seed, budget (thinking tokens; 0 = off), mark (1: see above).
+//! Request keys: id (a word, for requests that overlap), max (new tokens), temp, top_p, top_k (0 = off), min_p (0 = off: leave out tokens below min_p times the most likely one's probability), seed, budget (thinking tokens; 0 = off), mark (1: see above).
 //!
 //! Interleaving. Each running request has its own K/V cache, rings and convolution state (`Conv`); changing over swaps the
 //! engine's buffers, with the GPU idle. The running requests take turns: a chunk of prefill, or SLICE of decoding. A new one goes
@@ -75,10 +75,10 @@ const IDLE: Duration = Duration::from_secs(600);
 const FREE_NEW: usize = 25;
 const FREE_IDLE: usize = 15;
 
-struct Req { id: String, max: usize, temp: f32, top_p: f32, top_k: usize, seed: u64, budget: usize, len: usize, mark: bool }
+struct Req { id: String, max: usize, temp: f32, top_p: f32, top_k: usize, min_p: f32, ban_p1: u32, seed: u64, budget: usize, len: usize, mark: bool }
 
 fn parse_req(line: &str) -> Result<Req, String> {
-    let mut r = Req { id: String::new(), max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
+    let mut r = Req { id: String::new(), max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, ban_p1: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
     for kv in line.split_whitespace().skip(1) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad field {kv}"))?;
         let bad = || format!("bad value {kv}");
@@ -88,6 +88,7 @@ fn parse_req(line: &str) -> Result<Req, String> {
             "temp" => r.temp = v.parse().map_err(|_| bad())?,
             "top_p" => r.top_p = v.parse().map_err(|_| bad())?,
             "top_k" => r.top_k = v.parse().map_err(|_| bad())?,
+            "min_p" => r.min_p = v.parse().map_err(|_| bad())?,
             "seed" => r.seed = v.parse().map_err(|_| bad())?,
             "budget" => r.budget = v.parse().map_err(|_| bad())?,
             "mark" => r.mark = v == "1",
@@ -128,8 +129,8 @@ impl Pick {
         let raw_cut = if softcap <= 0.0 { y } else if y <= -softcap { f32::NEG_INFINITY } else { softcap * (y / softcap).atanh() };
         let raw_cut = raw_cut - 1e-3 * raw_cut.abs() - 1e-3;
         let mut cand: Vec<(f32, u32)> = lg.iter().enumerate()
-            .filter(|&(i, &x)| x > raw_cut && Some(i as u32) != ban)
-            .filter_map(|(i, &x)| { let s = f(x) - m; if s > -30.0 { Some((s, i as u32)) } else { None } })
+            .filter(|&(i, &x)| x > raw_cut && Some(i as u32) != ban && i as u32 + 1 != r.ban_p1)
+            .filter_map(|(i, &x)| { let s = f(x) - m; if s > -30.0 && (r.min_p <= 0.0 || s >= r.min_p.ln()) { Some((s, i as u32)) } else { None } })
             .collect();
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         if r.top_k > 0 { cand.truncate(r.top_k); }
@@ -177,7 +178,7 @@ fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u
     let (saved, resumed) = j.chain.map_or(([0u32; 4], false), |s| (s, true));
     eng.set_tokens(state, &saved[..3]);
     eng.samp.set(Some(SampArgs { n: eng.n_vocab as u32, seed_lo: r.seed as u32, seed_hi: (r.seed >> 32) as u32, think, end,
-                                 budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, ..Default::default() }));
+                                 budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, min_p: r.min_p, ban_p1: r.ban_p1, ..Default::default() }));
     let allowed = |gen: usize, q: usize| gen < r.max && q + 2 < eng.max_ctx;
     // commit the step that consumes toks[q]; growing the cache needs an idle GPU, so wait for `prev` first if it must grow
     let commit = |q: usize, prev: Option<&crate::metal::CmdBuf>| {
@@ -253,7 +254,7 @@ fn gen_dspark(eng: &Engine, d: &Drafter, x: &DraftCtx, max_depth: usize, sess: &
     let old = saved.take();
     eng.set_tokens(state, &old.as_ref().map_or([0, 0, 0], |o| [o.thinking as u32, *think_n as u32, o.ban as u32]));
     let sa = SampArgs { n: eng.n_vocab as u32, seed_lo: r.seed as u32, seed_hi: (r.seed >> 32) as u32, think, end,
-                        budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, ..Default::default() };
+                        budget: r.budget as u32, state: state as u32, temp: r.temp, softcap: eng.softcap, min_p: r.min_p, ban_p1: r.ban_p1, ..Default::default() };
     let samp = (r.temp > 0.0).then_some(sa);     // None: greedy drafts and verify
     let mut q = sess.n_past;                     // the anchor's position
     let (t0, prof) = (Instant::now(), std::env::var("INKSERVE_PROF").is_ok());
@@ -543,7 +544,7 @@ struct Serve<'a, W: Write> {
     tk: &'a Tokenizer,
     dspark: Option<Rc<Drafter>>,
     depth: usize,
-    user: u32, think: u32, end: u32,
+    user: u32, think: u32, end: u32, eot: u32,
     cache: Cache,
     convs: Vec<Conv<'a>>,
     active: usize,
@@ -578,7 +579,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
     let mut s = Serve {
         eng: &eng, tk: &tk, dspark, depth: env("INKSERVE_DSPARK_DEPTH").unwrap_or(7).clamp(1, 7),
         user: special_id(&tk, eng.n_vocab, "<|message_user|>"), think: special_id(&tk, eng.n_vocab, "<|content_thinking|>"),
-        end: special_id(&tk, eng.n_vocab, "<|end_message|>"), cache,
+        end: special_id(&tk, eng.n_vocab, "<|end_message|>"), eot: special_id(&tk, eng.n_vocab, "<|endoftext|>"), cache,
         convs: vec![Conv { kv: None, sess: Session::new(&eng, &tk), live: Vec::new(), points: Vec::new(), draft, busy: false, used: 0 }],
         active: 0, lanes, clock: 0, inbox: Inbox::open(), waiting: VecDeque::new(), jobs: VecDeque::new(),
         slice: env("INKSERVE_SLICE_MS").map_or(SLICE, |ms| Duration::from_millis(ms as u64)),      // test hook: 0 changes over after every token
@@ -637,7 +638,8 @@ impl<'a, W: Write> Serve<'a, W> {
     }
 
     /// Accept a request: tokenize it and let it wait.
-    fn receive(&mut self, r: Req, body: &[u8]) {
+    fn receive(&mut self, mut r: Req, body: &[u8]) {
+        r.ban_p1 = self.eot + 1;                 // <|endoftext|> separates pretraining documents: never part of a reply
         let (t, t0) = (tag(&r.id), Instant::now());
         let toks = if r.mark { self.tk.encode_marked(body) } else { Ok(self.tk.encode(&String::from_utf8_lossy(body), true)) };
         let refused = match &toks {

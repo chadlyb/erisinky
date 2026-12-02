@@ -54,6 +54,8 @@ type Parser struct {
 	ToolCalls []ToolCall
 	// Malformed counts tool-call messages whose JSON didn't parse; their text goes to Content instead.
 	Malformed int
+	// Repaired counts tool calls whose envelope was damaged right after the name (see repairArgs) but whose arguments parsed.
+	Repaired int
 }
 
 // NewParser returns a parser that stops the answer at the first of stops.
@@ -204,9 +206,14 @@ func (p *Parser) finishTool() []Delta {
 	}
 	raw := p.toolBuf.Bytes()
 	if err := json.Unmarshal(raw, &body); err != nil || (body.Name == "" && name == "") {
-		// not a usable call: pass the text on, so the client sees what the model wrote
-		p.Malformed++
-		return p.content(string(raw))
+		args, ok := repairArgs(raw, name)
+		if !ok {
+			// not a usable call: pass the text on, so the client sees what the model wrote
+			p.Malformed++
+			return p.content(string(raw))
+		}
+		body.Name, body.Args = name, args
+		p.Repaired++
 	}
 	if body.Name == "" {
 		body.Name = name
@@ -219,6 +226,31 @@ func (p *Parser) finishTool() []Delta {
 	p.calls++
 	p.ToolCalls = append(p.ToolCalls, tc)
 	return []Delta{{ToolCall: &tc}}
+}
+
+// repairArgs recovers a call whose envelope {"name":NAME,"args":{...}} was damaged between the name and the arguments:
+// at temperature 1 the model sometimes drops the `,"args"` or draws a stray token there (`{"name":"read_file"args":{...}}`).
+// It applies only when the text starts with the name the message header already gave, and takes the first complete JSON
+// object after it as the arguments.
+func repairArgs(raw []byte, name string) (json.RawMessage, bool) {
+	if name == "" {
+		return nil, false
+	}
+	prefix := `{"name":` + jsonString(name)
+	s := bytes.TrimSpace(raw)
+	if !bytes.HasPrefix(s, []byte(prefix)) {
+		return nil, false
+	}
+	rest := s[len(prefix):]
+	i := bytes.IndexByte(rest, '{')
+	if i < 0 {
+		return nil, false
+	}
+	var args json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(rest[i:])).Decode(&args); err != nil || len(args) == 0 || args[0] != '{' {
+		return nil, false
+	}
+	return args, true
 }
 
 func newCallID() string {

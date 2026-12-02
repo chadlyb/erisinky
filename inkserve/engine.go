@@ -76,6 +76,7 @@ type GenParams struct {
 	Temp      float64
 	TopP      float64
 	TopK      int
+	MinP      float64 // 0: off
 	Seed      uint64
 	Budget    int // thinking tokens; 0 = no limit
 }
@@ -247,8 +248,8 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 		delete(e.calls, id)
 		e.mu.Unlock()
 	}()
-	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d seed=%d budget=%d mark=1 len=%d\n",
-		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, p.Seed, p.Budget, len(prompt)) + prompt); err != nil {
+	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d min_p=%s seed=%d budget=%d mark=1 len=%d\n",
+		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, ftoa(p.MinP), p.Seed, p.Budget, len(prompt)) + prompt); err != nil {
 		return res, e.deadErr()
 	}
 

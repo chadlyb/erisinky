@@ -181,7 +181,8 @@ impl Engine {
         self.go(&e, C_ARGMAX, "k_sdecide", &a, (depth, 1, 1), 32);
         // the bonus position: a plain draw from p
         let lo = self.ar.vlog + (depth * rows) as u32;
-        self.go(&e, C_ARGMAX, "k_gumbel", &SampArgs { logits_off: lo, pos: (q + depth) as u32, ..samp }, (self.n_vocab.div_ceil(256), 1, 1), 256);
+        let g = self.minp_pre(&e, SampArgs { logits_off: lo, pos: (q + depth) as u32, ..samp });
+        self.go(&e, C_ARGMAX, "k_gumbel", &g, (self.n_vocab.div_ceil(256), 1, 1), 256);
         let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (self.max_ctx + 3 + depth) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };
         self.go(&e, C_ARGMAX, "k_argmax1", &am, (128, 1, 1), 1024);
         self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
@@ -351,7 +352,7 @@ impl Engine {
             if let Some(sa) = samp {
                 // keep q's logits for the acceptance test (speculative sampling), then draw the proposal
                 self.go(&e, C_ARGMAX, "k_dcopyf", &DEwArgs { a_off: logit, b_off: s.qlog + (st * rows) as u32, c_off: 0, n: rows as u32 }, (rows.div_ceil(256), 1, 1), 256);
-                let g = SampArgs { logits_off: logit, pos: (n + st) as u32, ..sa };
+                let g = SampArgs { logits_off: logit, pos: (n + st) as u32, min_p: 0.0, ..sa };      // the drafter's own q: unfiltered
                 self.go(&e, C_ARGMAX, "k_gumbel", &g, (self.n_vocab.div_ceil(256), 1, 1), 256);
             }
             let am = ArgmaxArgs { logits_off: logit, n: self.n_vocab as u32, part_off: self.ar.amax, nparts: 128, out_index: (n + st + 1) as u32, bad_slot: self.bad_slot(), pad: [0; 2] };

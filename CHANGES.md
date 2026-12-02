@@ -59,6 +59,7 @@ Upstream's results are kept: on the test prompts, Q4_K_M's prefill logits have t
 | Lanes (`Engine::swap_kv`, `src/serve.rs`): up to 4 requests run interleaved, each in its own context | A short request waited for a long one: 16–20 s for its first token, now 0.2–1.7 s. Tokens and logits are those of the request alone, bit for bit |
 | The request log also has waiting time, time to first token, pauses, lanes, free memory and sampling (inkserve/README.md → The log) | It showed whether a request was slow, but not why: queued, paused for others, or sampling on the CPU |
 | Keep-alives in streams | Clients time out while a request waits behind others or on a long prompt |
+| Min-p sampling (`-min-p`, default 0.05; `min_p` per request), on the GPU and in DSpark's verify kernels; `<\|endoftext\|>` is never drawn; tool calls damaged right after the name are repaired (inkserve/README.md → Tool calls) | At temperature 1 ~1 in 10 tool calls broke: the model leaves ~10% of the mass on a long tail of junk tokens where `,` belongs (llama.cpp's Q8_0 agrees). With the three: 0 of 60 |
 
 ### Robustness
 
