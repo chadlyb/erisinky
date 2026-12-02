@@ -33,7 +33,7 @@ Upstream is a fast single-stream engine and command-line program for the Q4_K_M 
 | Sampling on the GPU (`k_gumbel`, `k_sampstate`) | Upstream's chained decoding is greedy only. An exact Gumbel-max draw keeps sampled decoding at the chained speed |
 | Prefill MoE kernel compiled per weight format and role (`MOE_SG_T`, `Engine::moe_sg`) | One kernel with every format's branches cost 6–8% of a prefill |
 | Balanced matvec layouts for the 8-bit formats | The 8-bit file first decoded 8–12% slower than Q4_K_M; now 6–8% |
-| Small-batch verify pass (`encode_verify`, `k_mvT`, `k_attn_hs`, `k_moe_*T`, `k_mix_bw`) and DSpark speculative decoding (`engine/dspark.rs`, `gen_dspark`) | Opt-in. Exact in distribution. 1.06–1.07× on coding-agent text in the latest test |
+| Small-batch verify pass (`encode_verify`, `k_mvT`, `k_attn_hs`, `k_moe_*T`, `k_mix_bw`) and DSpark speculative decoding (`engine/dspark.rs`, `gen_dspark`) | Opt-in. Exact in distribution. 1.28× on coding-agent text (59 turns, 2026-12-01) |
 
 Measured on an M5 Max, Q4_K_M, greedy, two alternating runs, upstream `d1d5263` plus pull request 2 against this repository:
 

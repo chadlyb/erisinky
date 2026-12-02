@@ -9,7 +9,7 @@ This fork makes erisinky run Inkling 2 Mini closer to how its makers released it
 - **Closer to the release.** The model's experts were released in NVFP4 and MXFP8, two low-bit float formats. Stock erisinky reads a GGUF that re-quantized them to Q4_K. This fork reads the released bits as they are, and keeps attention and the embedding at 8 bits. Its top predictions agree with a near-lossless reference 93.6–95.6% of the time, against 85–89% for Q4_K_M.
 - **Fast to serve.** Tuned kernels win back most of the cost of the bigger file. Sampling on the GPU lets sampled decoding run as fast as erisinky's greedy loop. Served decode is 89 / 79 / 63 tok/s at ~1K / 11K / 35K context.
 - **Ready for agents.** `inkling serve` keeps the model loaded and reuses the cached prefix across requests. inkserve (in [inkserve/](inkserve/)) puts an OpenAI-style API in front: tool calls, the model's chat template, reasoning effort and a thinking budget.
-- **Speculative decoding, measured honestly.** DSpark, with the release's own drafter, is built and exact in distribution. On agent text it gains only ~3%, because the drafter's guesses are accepted too rarely to repay a verify pass. It's opt-in.
+- **Speculative decoding.** DSpark, with the release's own drafter, is built and exact in distribution. It decodes agent replies 1.28× faster (1.13–1.44× by task). Until 2026-12-01 it gained only ~3%: our drafter windowed the layer the official config makes global. It's opt-in. Full log: [DSPARK.md](DSPARK.md).
 
 ## Results and experiments
 

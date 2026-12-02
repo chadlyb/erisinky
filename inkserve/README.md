@@ -51,8 +51,8 @@ inkserve -listen 127.0.0.1:8045 -engine ~/erisinky-eval/src/target/release/inkli
 | `-budget` | 8192 | default thinking budget in tokens (0: no limit) |
 | `-temperature`, `-top-p`, `-top-k` | 1.0, 1.0, 0 | default sampling (the model's own defaults). With top-p or top-k set, sampling moves to the CPU, ~1 ms per token slower (ARCHITECTURE.md → Sampling) |
 | `-max-tokens` | 0 | default reply limit (0: up to the end of the context) |
-| `-dspark` | off | path to `Inkling-2-Mini-dspark.gguf`: speculative decoding with the drafter. It's exact in distribution, and about 3% faster on agent replies (0.95–1.15× by prompt; DSPARK.md → DSpark in the engine's serve loop). It applies to the default sampling path (no top-k / top-p) |
-| `-lanes` | 4 | conversations that can run at the same time, taking turns (ARCHITECTURE.md → Lanes). Each holds its K/V in memory (32 KiB per token, plus up to 160 MiB), on top of `-cache-gb`. 1: one request after the other. Always 1 with `-dspark` |
+| `-dspark` | off | path to `Inkling-2-Mini-dspark.gguf`: speculative decoding with the drafter. It's exact in distribution, and 1.28× faster on agent replies (1.13–1.44× by task; DSPARK.md → The global layer). It applies to the default sampling path (no top-k / top-p), and costs 4 KiB of memory per token of context |
+| `-lanes` | 4 | conversations that can run at the same time, taking turns (ARCHITECTURE.md → Lanes). Each holds its K/V in memory (32 KiB per token, plus up to 160 MiB), on top of `-cache-gb`. 1: one request after the other |
 | `-cache-gb` | 4 | memory for parked conversations and shared openings, in GiB. 0 keeps only the live conversation (ARCHITECTURE.md → Prefix cache) |
 | `-cache-dir` | off | a private folder (0700) for system-prompt cartridges, which survive restarts. They hold prompt contents |
 | `-cache-disk-gb` | 8 | disk limit for `-cache-dir`, in GiB |

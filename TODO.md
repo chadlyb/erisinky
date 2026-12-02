@@ -17,8 +17,8 @@ Engine work. The server's list is [inkserve/TODO.md](inkserve/TODO.md). Ideas no
 
 ## Later
 
-- **DSpark** is in, opt-in (DSPARK.md): about 1.03× on agent replies (0.95–1.15×). Levers left:
-  - acceptance: the drafter keeps 1.7–2.8 tokens per cycle on agent text. A drafter fine-tuned on agent transcripts would help most.
-  - verify cost: a 4-token pass reads the union of its tokens' experts, ~2× a decode step. That's bandwidth, so kernel tuning has little left.
-  - an end-to-end agent eval with DSpark on, to see the gain on real turns (the serve benchmark used 300-token continuations)
+- **DSpark** is in, opt-in (DSPARK.md): 1.28× on agent replies (1.13–1.44×) since its global layer was fixed (2026-12-01). Left:
+  - deploy it and check real turns, with lanes, in the request log
+  - a cheaper verify pass (it reads the union of the tokens' experts)
+  - copying drafts on top of it, for text that repeats the context (an LZ77/PPM drafter replayed at 1.19× alone on agent transcripts; not measured together with DSpark)
 - **Batched decode of several conversations.** inky has this; see the comparison and the measured ceiling in IDEAS.md → Serving. Interleaving (one at a time on the GPU) is done: inkserve/ARCHITECTURE.md → Lanes.

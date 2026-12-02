@@ -1,6 +1,33 @@
 # DSpark speculative decoding: design notes
 
-Status: **built and deployed, opt-in** (2026-11-23). `inkserve -dspark Inkling-2-Mini-dspark.gguf` turns it on; it's off by default. On agent replies it gains about 3% (0.95–1.15× by prompt; Serving modes → DSpark in the engine's serve loop). This note covers the design, the build and the measurements of speculative decoding with Inkling's bundled DSpark drafter in erisinky.
+Status: **built, opt-in** (2026-11-23; fixed 2026-12-01). `inkserve -dspark Inkling-2-Mini-dspark.gguf` turns it on; it's off by default. On agent replies it now decodes **1.28× faster** (1.13–1.44× by task; The global layer, below). Until 2026-12-01 it gained about 3%: our drafter saw only the newest 1,023 positions in every layer. This note covers the design, the build and the measurements of speculative decoding with Inkling's bundled DSpark drafter in erisinky.
+
+## The global layer (2026-12-01)
+
+Upstream erisinky's DSpark (v0.2) kept about twice as many drafts per cycle as ours on the same prompts. The official config has `local_layer_ids: [0, 2]`: the drafter's middle layer attends to the whole context, and ours, like omlx's, saw only the newest 1,023 positions. Windowing upstream's the same way dropped it from 137 to 101 tok/s on seven agent turns. Our scheduler also never drafted past depth 3: it assumed drafts beyond the third are kept half the time and never tried them.
+
+- **Its context is the conversation's** (`DraftCtx`, `engine/dspark.rs`): K/V of layer 1 for every position, 4 KiB per token in blocks like the full-attention cache's. So parked conversations and cartridges carry it (prefix.rs), and the windows of layers 0 and 2 go into each restore point with the conv state. A context that comes from where the drafter has not looked keeps its range [lo, n) and attends to that only.
+- **Filled in the prefill's own command buffers** (`encode_draft_fill`): the taps (now half, in a 4,096-position ring of their own) are projected 256 positions at a time with the batched GEMM, so the result doesn't depend on where a prompt is split. Windows are projected only for a piece's last 1,023 positions (where a point may be taken). Measured on a 63K prompt: 21.3 s, as with the old DSpark; plain prefill 20.3 s.
+- **Attention** (`k_dattng`, `k_dattngc`): all 8 block rows at once, 64 partial softmaxes per head, combined.
+- **Depth** up to 7 (`INKSERVE_DSPARK_DEPTH`, default 7). A depth tried fewer than 4 times is expected to keep what the one before it keeps.
+- **Lanes:** DSpark no longer forces one lane. Each conversation has its own drafter context; changing over saves the windows. `gen_dspark` pauses between cycles, or after a step of a plain stretch, and resumes where it was: a paused stretch finishes its length, so pausing changes no draw.
+- **Checks:** `proto_test.py`, `sample_test.py`, `prefix_test.py` and `lanes_test.py` pass with `INKSERVE_TEST_REF` set and without (2026-12-01). `lanes_test.py` takes the variable now; before parking carried the drafter's context it found 62 replies that differed after a restore.
+- **Speed** (`native-q8rest-o6`, T = 1, budget 8,192, 59 recorded agent turns of ten coding tasks, up to 1,200 tokens each, the same binary with and without the drafter): 77.3 → 98.7 tok/s, **1.28×**.
+
+  | Task | Plain | DSpark | |
+  |---|---|---|---|
+  | add a flag | 76.4 | 88.7 | 1.16× |
+  | rename a field | 83.2 | 94.5 | 1.13× |
+  | write tests | 80.4 | 112.7 | 1.40× |
+  | move code to a file | 87.0 | 125.5 | 1.44× |
+  | metrics endpoint | 73.5 | 95.6 | 1.30× |
+  | error messages | 82.1 | 102.1 | 1.24× |
+  | review | 75.2 | 94.6 | 1.26× |
+  | doc comments | 74.0 | 97.2 | 1.31× |
+  | refactor | 83.8 | 112.2 | 1.34× |
+  | rewrite a file | 85.8 | 104.7 | 1.22× |
+
+  Replies differ between the two (the drafts use other random numbers; each reply's distribution is the same).
 
 ## Why it matters
 
@@ -13,7 +40,7 @@ It ships as `mtp.safetensors` next to the model, described by `mtp_config` in `c
 | Part | Shape |
 |---|---|
 | Layers | 3 dense transformer layers, hidden 2304, 24 query / 8 K/V heads × 128, MLP 9216 (SiLU-gated), RoPE θ = 1e6 |
-| Attention | over the target's context (its own `k_proj_ctx` / `v_proj_ctx` and `k_norm_ctx`) and over the block, both directions. Every layer sees only the newest 1,023 context positions |
+| Attention | over the target's context (its own `k_proj_ctx` / `v_proj_ctx` and `k_norm_ctx`) and over the block, both directions. Layers 0 and 2 see the newest 1,023 context positions; layer 1 sees all of them (`local_layer_ids [0, 2]`) |
 | Context taps | the target's hidden state at layer visits 5, 23, 41 and 48 (counting each pass through the looped core, so 48 = the final norm's input). Each draft layer mixes the 4 taps with its own softmax weights (`fuse_weight`), RMS-normalizes, and projects them to context K/V |
 | Block | the anchor (last accepted) token plus `block_size − 1` = 7 copies of `mask_embed`. Only the masks propose |
 | Proposals | the target's LM head on the draft's output, plus a per-step bias from an RNN "Markov head" (rank 256). The bias reads a `[V, 256]` matrix, the LM head folded into `hidden_out` once at load. The RNN makes proposals sequential |
@@ -38,7 +65,7 @@ In erisinky that's `cur` just before the i-th `layer()` / `layer_b()` call. Id 4
 3. k = `k_norm_ctx`(`k_proj_ctx`(mixed)) per head, then RoPE at the position's absolute index.
 4. v = `v_proj_ctx`(mixed).
 
-Every layer, the full-attention one included, attends only the newest 1,023 context positions.
+Layers 0 and 2 attend only the newest 1,023 context positions; layer 1 attends to all of them (`mtp_config.local_layer_ids` is `[0, 2]`). omlx, which this spec first followed, windows all three; so did we until 2026-12-01.
 
 **One draft pass.** The block is the anchor (the newest committed token, not yet run through the target) plus 7 masks, at positions n … n+7, where n = the number of committed context positions.
 1. Embed the block:
