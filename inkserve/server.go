@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -79,7 +81,14 @@ type chatRequest struct {
 	// thinking budget: thinking_budget (omlx) or thinking_budget_tokens (LM Studio); 0 or less turns it off
 	ThinkingBudget       *int `json:"thinking_budget"`
 	ThinkingBudgetTokens *int `json:"thinking_budget_tokens"`
+	// n > 1: several samples of the prompt, decoded side by side; each choice also carries "confidence" (non-standard)
+	N *int `json:"n"`
+	// "boxed" (with n > 1): also vote over the choices' last \boxed{} answers, each weighted by its confidence (non-standard)
+	Vote string `json:"vote"`
 }
+
+// MaxN is the most samples one request may ask for (the engine's limit).
+const MaxN = 8
 
 type apiError struct {
 	status int
@@ -158,6 +167,23 @@ func (s *Server) prepare(req *chatRequest) (string, GenParams, []string, *apiErr
 			p.Budget = max(*v, 0)
 		}
 	}
+	if req.N != nil {
+		if *req.N < 1 || *req.N > MaxN {
+			return "", GenParams{}, nil, badRequest("n must be 1 to %d", MaxN)
+		}
+		p.N = *req.N
+	}
+	if p.N > 1 {
+		if p.TopK > 0 || p.TopP < 1 {
+			return "", GenParams{}, nil, badRequest("n > 1 does not work with top_k or top_p (the samples are drawn on the GPU)")
+		}
+		if req.Stream {
+			return "", GenParams{}, nil, badRequest("n > 1 does not stream yet")
+		}
+	}
+	if req.Vote != "" && req.Vote != "boxed" {
+		return "", GenParams{}, nil, badRequest("vote must be \"boxed\"")
+	}
 	stops, err := parseStop(req.Stop)
 	if err != nil {
 		return "", GenParams{}, nil, badRequest("%v", err)
@@ -233,6 +259,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		s.stream(w, r.Context(), &req, id, created, prompt, params, parser, start)
 		return
 	}
+	if params.N > 1 {
+		s.chatN(w, r, &req, id, created, prompt, params, stops, start)
+		return
+	}
 	res, err := s.Engine.Generate(r.Context(), prompt, params, nil, func(special bool, b []byte) error {
 		parser.Push(special, b)
 		if parser.Stopped {
@@ -262,6 +292,128 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finishReason(res, parser)}},
 		"usage":   makeUsage(res),
 	})
+}
+
+// chatN answers an n > 1 request: one choice per sample, each parsed on its own (thinking, tool calls, stop strings).
+func (s *Server) chatN(w http.ResponseWriter, r *http.Request, req *chatRequest, id string, created int64, prompt string, params GenParams,
+	stops []string, start time.Time) {
+	parsers := make([]*Parser, params.N)
+	for i := range parsers {
+		parsers[i] = NewParser(stops)
+	}
+	ends := make([]SampleEnd, params.N)
+	res, err := s.Engine.GenerateN(r.Context(), prompt, params, nil, func(i int, special bool, b []byte) error {
+		if i < 0 || i >= len(parsers) {
+			return fmt.Errorf("engine: sample %d of %d", i, len(parsers))
+		}
+		parsers[i].Push(special, b)
+		if parsers[i].Stopped {
+			return ErrStop
+		}
+		return nil
+	}, func(i int, e SampleEnd) {
+		if i >= 0 && i < len(ends) {
+			ends[i] = e
+		}
+	})
+	for _, p := range parsers {
+		p.Push(true, []byte(tokEnd))
+	}
+	s.logRequest(res, err, start, params, parsers[0])
+	if err != nil {
+		writeError(w, &apiError{status: http.StatusInternalServerError, msg: err.Error()})
+		return
+	}
+	if res.Reason == "context" {
+		writeError(w, contextError(res, s.Engine.Ctx))
+		return
+	}
+	choices := make([]any, params.N)
+	answers := make([]string, params.N)
+	for i, p := range parsers {
+		msg := map[string]any{"role": "assistant", "content": p.Content.String()}
+		if p.Reasoning.Len() > 0 {
+			msg["reasoning_content"] = p.Reasoning.String()
+		}
+		if len(p.ToolCalls) > 0 {
+			msg["tool_calls"] = p.ToolCalls
+		}
+		finish := "stop"
+		if len(p.ToolCalls) > 0 {
+			finish = "tool_calls"
+		} else if ends[i].Reason == "length" {
+			finish = "length"
+		}
+		answers[i] = lastBoxed(p.Content.String())
+		choices[i] = map[string]any{"index": i, "message": msg, "finish_reason": finish,
+			"confidence": map[string]any{"entropy_mean": ends[i].EntMean, "entropy_tail": ends[i].EntTail, "entropy_worst": ends[i].EntWorst,
+				"seed": ends[i].Seed, "tokens": ends[i].GenTokens}}
+	}
+	out := map[string]any{
+		"id": id, "object": "chat.completion", "created": created, "model": s.Model,
+		"choices": choices, "usage": makeUsage(res),
+	}
+	if req.Vote == "boxed" {
+		out["vote"] = voteBoxed(answers, ends)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// VoteScale weights a choice's vote by exp(-VoteScale * its entropy over the last 256 tokens). Gentle on purpose: on
+// fresh problems the final confidence of wrong answers was often high (IDEAS.md, "Confidence-weighted voting"); at
+// scales up to 3 it never did worse than a plain majority, and on AIME it did better.
+const VoteScale = 3.0
+
+// voteBoxed: the answer with the most weight among the choices that gave a \boxed{} answer.
+func voteBoxed(answers []string, ends []SampleEnd) map[string]any {
+	weight := map[string]float64{}
+	count := map[string]int{}
+	first := map[string]int{}
+	for i, a := range answers {
+		if a == "" {
+			continue
+		}
+		w := 1.0
+		if t := ends[i].EntTail; t == t { // not NaN
+			w = math.Exp(-VoteScale * t)
+		}
+		if _, ok := first[a]; !ok {
+			first[a] = i
+		}
+		weight[a] += w
+		count[a]++
+	}
+	best, bw := "", -1.0
+	for a, w := range weight {
+		if w > bw || (w == bw && first[a] < first[best]) {
+			best, bw = a, w
+		}
+	}
+	if best == "" {
+		return map[string]any{"answer": nil, "votes": count}
+	}
+	return map[string]any{"answer": best, "choice": first[best], "votes": count, "weights": weight}
+}
+
+// lastBoxed returns the content of the last \boxed{...} in s (balanced braces), or "".
+func lastBoxed(s string) string {
+	i := strings.LastIndex(s, `\boxed{`)
+	if i < 0 {
+		return ""
+	}
+	j, depth := i+len(`\boxed{`), 1
+	for k := j; k < len(s); k++ {
+		switch s[k] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(s[j:k])
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) stream(w http.ResponseWriter, ctx context.Context, req *chatRequest, id string, created int64,

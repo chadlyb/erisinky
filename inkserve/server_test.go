@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,10 @@ func TestMain(m *testing.M) {
 		mu.Lock()
 		stops[kv["id"]] = stop
 		mu.Unlock()
+		if k, _ := strconv.Atoi(kv["n"]); k > 1 {
+			go fakeReplyN(&mu, kv["id"], k)
+			continue
+		}
 		go fakeReply(&mu, kv["id"], string(b), stop)
 	}
 }
@@ -102,6 +107,23 @@ func fakeReply(mu *sync.Mutex, id, body string, stop chan struct{}) {
 		return
 	}
 	say("T 7 s "+fmt.Sprintf("%x", tokEnd), "E stop gen=3 think=0 us=1")
+}
+
+// fakeReplyN: k samples, sample i answering \boxed{42} or \boxed{41} (odd i), with odd samples more confident at the end
+func fakeReplyN(mu *sync.Mutex, id string, k int) {
+	mu.Lock()
+	defer mu.Unlock()
+	fmt.Printf("@%s P prompt=5 cached=0 us=1\n", id)
+	for i := range k {
+		ans := "42"
+		tail := 0.5
+		if i%2 == 1 {
+			ans, tail = "41", 0.3
+		}
+		fmt.Printf("@%s t %d 5 s %x\n@%s t %d 6 n %x\n@%s t %d 7 s %x\n", id, i, tokText, id, i, "so \\boxed{"+ans+"}", id, i, tokEnd)
+		fmt.Printf("@%s e %d stop gen=3 think=0 seed=%d ent_mean=0.2 ent_tail=%g ent_worst=0.9\n", id, i, 100+i, tail)
+	}
+	fmt.Printf("@%s E stop gen=%d think=0 us=1\n", id, 3*k)
 }
 
 func fakeEngine(t *testing.T) *Engine {
@@ -319,4 +341,50 @@ func TestKeepAlivesStop(t *testing.T) {
 		}
 	}
 	time.Sleep(5 * time.Millisecond)
+}
+
+func TestChatN(t *testing.T) {
+	s := &Server{Model: "m", Engine: fakeEngine(t), Log: log.New(io.Discard, "", 0), Defaults: Defaults{Effort: 0.2, Temperature: 1, TopP: 1}}
+	post := func(extra string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]`+extra+`}`)))
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	code, out := post(`,"n":3,"vote":"boxed"`)
+	if code != 200 {
+		t.Fatalf("n=3: %d %v", code, out)
+	}
+	choices := out["choices"].([]any)
+	if len(choices) != 3 {
+		t.Fatalf("%d choices", len(choices))
+	}
+	for i, c := range choices {
+		c := c.(map[string]any)
+		content := c["message"].(map[string]any)["content"].(string)
+		want := "42"
+		if i == 1 {
+			want = "41"
+		}
+		conf := c["confidence"].(map[string]any)
+		if int(c["index"].(float64)) != i || !strings.Contains(content, want) || int(conf["seed"].(float64)) != 100+i || c["finish_reason"] != "stop" {
+			t.Errorf("choice %d: %v", i, c)
+		}
+	}
+	vote := out["vote"].(map[string]any)
+	if vote["answer"] != "42" || int(vote["choice"].(float64)) != 0 {
+		t.Errorf("vote: %v", vote)
+	}
+	if u := out["usage"].(map[string]any); int(u["completion_tokens"].(float64)) != 9 {
+		t.Errorf("usage: %v", u)
+	}
+	for _, bad := range []string{`,"n":9`, `,"n":0`, `,"n":2,"top_k":40`, `,"n":2,"stream":true`, `,"n":2,"vote":"sum"`} {
+		if code, _ := post(bad); code != 400 {
+			t.Errorf("%s: %d, want 400", bad, code)
+		}
+	}
+	if b := lastBoxed(`a \boxed{1} b \boxed{\frac{1}{2}} c`); b != `\frac{1}{2}` {
+		t.Errorf("lastBoxed: %q", b)
+	}
 }

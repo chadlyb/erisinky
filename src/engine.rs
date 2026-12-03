@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
 mod dspark;
+mod rows;
+pub use rows::Rows;
 pub use dspark::{DraftCtx, Drafter};
 
 pub const E: usize = 2304;
@@ -67,6 +69,8 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
+/// slots of the per-token entropy ring (more than the steps a generation loop keeps in flight)
+pub const ENT_RING: usize = 64;
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
@@ -88,7 +92,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm", "k_gumbel", "k_sampstate", "k_zero",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_tapcopy", "k_slse", "k_sresid", "k_sdecide", "k_dcopyf", "k_dctx_mix", "k_dctx_fin", "k_dfill", "k_drms", "k_dqk", "k_dattn", "k_dctx_fing", "k_dattng", "k_dattngc", "k_dadd", "k_dsilu", "k_dmin", "k_dmv_bf16", "k_dmgate", "k_dmfin", "k_dzero", "k_attn_hs", "k_attn_hs_comb", "k_moe_routeT", "k_moe_guT2", "k_moe_guT3", "k_moe_guT4", "k_moe_guT5", "k_moe_guT6", "k_moe_guT7", "k_moe_guT8", "k_moe_downT2", "k_moe_downT3", "k_moe_downT4", "k_moe_downT5", "k_moe_downT6", "k_moe_downT7", "k_moe_downT8", "k_mvT2", "k_mvT3", "k_mvT4", "k_mvT5", "k_mvT6", "k_mvT7", "k_mvT8", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id", "k_mix_bw_1_1", "k_mix_bw_2_1", "k_mix_bw_3_1", "k_mix_bw_4_1", "k_mix_bw_5_1", "k_mix_bw_6_1", "k_mix_bw_1_3", "k_mix_bw_2_3", "k_mix_bw_3_3", "k_mix_bw_4_3", "k_mix_bw_5_3", "k_mix_bw_6_3", "k_mix_bw_1_4", "k_mix_bw_2_4", "k_mix_bw_3_4", "k_mix_bw_4_4", "k_mix_bw_5_4", "k_mix_bw_6_4", "k_mix_bw_id",
-    "k_touch",
+    "k_touch", "k_ent1", "k_ent2",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -335,7 +339,7 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub ent: u32, pub total: u32,
     /// a verify pass's logits, one row of the output head per position (up to 8)
     pub vlog: u32,
     /// the DSpark drafter's scratch and context rings (dspark::DScratch)
@@ -370,10 +374,11 @@ impl Arena {
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
+        let ent = take(ENT_RING + 3 * 128);       // per-token entropy ring, then k_ent1's partials
         let vlog = take(8 * vocab_pad);
         let dsp = take(dspark::DScratch::new(0, vocab_pad).total as usize);
         let vhist = take(N_SLOT * 11 * NCH);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, vlog, dsp, vhist, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, ent, vlog, dsp, vhist, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -397,6 +402,14 @@ pub struct Engine {
     w: Buf, pub pb: Buf, cs: std::cell::RefCell<Buf>, pub toks: Buf, ctr: Buf,
     /// when set, a step's argmax becomes a draw (SampArgs); serve.rs sets it for one generation
     pub samp: std::cell::Cell<Option<SampArgs>>,
+    /// the sampling tail also writes the entropy of each next-token distribution (softcapped, temperature 1) into the ring at
+    /// `ar.ent` (`entropy_at`); serve turns it on for requests that report confidence
+    pub ent_on: std::cell::Cell<bool>,
+    /// several samples decoded side by side (rows.rs), and the row being encoded (its buffers replace the context's)
+    rows: std::cell::RefCell<Option<Rows>>, row: std::cell::Cell<Option<usize>>,
+    /// rows being encoded together: every dispatch goes out once per row (at its buffers), then one barrier; with each
+    /// row's sampler arguments, and the K/V kind (sliding / full) the layer last bound
+    fan: std::cell::RefCell<Vec<(usize, SampArgs)>>, kv_full_bound: std::cell::Cell<bool>,
     /// set while a verify pass is encoded (encode_verify): small-T kernels, logits for every position
     pub verify: std::cell::Cell<bool>,
     /// DSpark: capture the drafter's target features of every position >= tap_from into the tap ring
@@ -586,7 +599,7 @@ impl Engine {
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(), taps: std::cell::RefCell::new(tapb), draft: Default::default(), draft_local: Default::default(),
+            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), ent_on: Default::default(), rows: Default::default(), row: Default::default(), fan: Default::default(), kv_full_bound: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(), taps: std::cell::RefCell::new(tapb), draft: Default::default(), draft_local: Default::default(),
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -611,7 +624,7 @@ impl Engine {
         ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
     }
     /// bind the K/V buffer a layer's kernels address through buffer 3
-    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    fn bind_kv(&self, e: &Enc, swa: bool) { self.kv_full_bound.set(!swa); if self.bind_row_kv(e, swa) { return; } if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
     /// positions the K/V cache can hold right now
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
@@ -1401,6 +1414,11 @@ impl Engine {
     /// step completes)
     pub fn bad_logits(&self) -> bool { self.token_at(self.max_ctx + 12) != 0 || gpu_failed() }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    /// put saved logits back (a restore: the next draw comes from them)
+    pub fn set_logits(&self, l: &[f32]) {
+        assert_eq!(l.len(), self.n_vocab);
+        unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), (self.act.borrow().contents().as_ptr() as *mut f32).add(self.ar.logits as usize), l.len()); }
+    }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
@@ -1896,7 +1914,8 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs.borrow(), 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1);
+        if !self.bind_row(e) { e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs.borrow(), 0, 4); e.buf(&self.toks, 0, 6); }
         e.buf(&self.ctr, 0, 7);
     }
 
@@ -1913,8 +1932,14 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 { return; }
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
-        e.dispatch(grid, tg);
+        self.dispatch_fan(e, grid, tg);
         e.barrier();
+    }
+    /// one dispatch, or one per fanned row (rows.rs) at that row's buffers
+    fn dispatch_fan(&self, e: &Enc, grid: (usize, usize, usize), tg: usize) {
+        let fan = self.fan.borrow();
+        if fan.is_empty() { e.dispatch(grid, tg); return; }
+        for &(r, _) in fan.iter() { self.bind_fan_row(e, r); e.dispatch(grid, tg); }
     }
     fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) { self.mv_post(e, cls, segs, MvArgs::default()); }
     fn mv_post(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs) {
@@ -1951,7 +1976,7 @@ impl Engine {
         }
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
-        e.dispatch((jobs.len(), t, 1), 768);
+        self.dispatch_fan(e, (jobs.len(), t, 1), 768);
         e.barrier();
     }
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -2036,6 +2061,22 @@ impl Engine {
     }
     /// the logits' argmax -> toks[pos + 1]; with `samp` set, a Gumbel-max draw and the thinking budget's state machine
     fn sample_tail(&self, e: &Enc, pos: usize) {
+        let nfan = self.fan.borrow().len();
+        if nfan == 1 { let s = self.fan.borrow()[0].1; self.samp.set(Some(s)); }
+        if nfan > 1 {
+            // each row with its own sampler arguments
+            let fan = self.fan.replace(Vec::new());
+            let saved = self.samp.get();
+            for &(r, s) in &fan {
+                *self.fan.borrow_mut() = vec![(r, s)];
+                self.samp.set(Some(s));
+                self.sample_tail(e, pos);
+            }
+            self.samp.set(saved);
+            *self.fan.borrow_mut() = fan;
+            return;
+        }
+        if self.ent_on.get() { self.encode_entropy(e, pos); }
         let samp = self.samp.get().map(|s| self.minp_pre(e, SampArgs { pos: pos as u32, logits_off: self.ar.logits, ..s }));
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_gumbel", s, (self.n_vocab.div_ceil(256), 1, 1), 256); }
         let nparts = 128u32;
@@ -2044,6 +2085,18 @@ impl Engine {
         self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_sampstate", s, (1, 1, 1), 32); }
     }
+    /// The entropy (nats) of the next-token distribution in the logits, softcapped, at temperature 1 and before any ban or
+    /// min-p cut (the model's own uncertainty, comparable across requests), into the ring slot of position pos + 1.
+    /// Runs before k_gumbel, which overwrites the logits.
+    fn encode_entropy(&self, e: &Enc, pos: usize) {
+        #[repr(C)] struct EntArgs { logits_off: u32, n: u32, part_off: u32, out_off: u32, softcap: f32, pad: [u32; 3] }
+        let a = EntArgs { logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.ent + ENT_RING as u32,
+                          out_off: self.ar.ent + ((pos + 1) % ENT_RING) as u32, softcap: self.softcap, pad: [0; 3] };
+        self.go(e, C_ARGMAX, "k_ent1", &a, (128, 1, 1), 1024);
+        self.go(e, C_ARGMAX, "k_ent2", &a, (1, 1, 1), 32);
+    }
+    /// the entropy written for position q (valid while q is among the last ENT_RING positions sampled)
+    pub fn entropy_at(&self, q: usize) -> f32 { self.arena(self.ar.ent + (q % ENT_RING) as u32, 1)[0] }
     /// For min-p: the row's maximum, as k_argmax1's partials (the second half of the argmax scratch), for k_gumbel to read
     pub(crate) fn minp_pre(&self, e: &Enc, s: SampArgs) -> SampArgs {
         if s.min_p <= 0.0 || s.temp <= 0.0 { return s; }

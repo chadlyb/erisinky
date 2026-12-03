@@ -64,6 +64,7 @@ Per request, it reads:
 - `max_tokens` or `max_completion_tokens`
 - `temperature`, `top_p`, `top_k`, `min_p`, `seed` and `stop`
 - `tools`, plus `tool_choice` of `auto` or `none`
+- `n` (1–8) and `vote` (non-standard): see Several samples below
 
 It has no authentication, so keep it on loopback behind m5relay. Images and audio are rejected.
 
@@ -73,6 +74,14 @@ At temperature 1, ~1 in 10 tool calls came out broken (2026-12-01; 60 seeds of o
 - `-min-p 0.05` cuts that tail (10 → 4 of 60 on the GPU path). Accuracy is unchanged: 60 AIME 2025/2026 problems (effort 0.7, seed 42, the 8,192-token thinking budget, 16,384 cap) gave 48 right against 46 without it, 42 right in both, with 4% fewer tokens; one seed, so the +2 is noise.
 - `<|endoftext|>` (a pretraining separator, ~1% there) is never drawn; after it the model wrote unrelated documents.
 - A call whose envelope is damaged right after the name (`{"name":"read_file"args":{...}}`, a lost comma) is repaired when the text starts with the header's tool name and a complete JSON object follows; the log notes it. Other damage still goes to the client as text, with a warning in the log.
+
+### Several samples (`n`)
+
+`n` > 1 returns n choices of one prompt, decoded side by side in the engine: each step runs every live sample at once, so they share the GPU's work and its waits (about 1.35×, 1.6× and 1.8× the throughput of one at a time for 2, 4 and 8 samples at 2K context, 1.33×, 1.57× and 1.74× at 16K). Each choice is the reply a request with `n` = 1 and the seed in its `confidence` gets, token for token (without DSpark; with it, `n` = 1 decodes speculatively, with another random stream). Not with `top_k` or `top_p` (the samples are drawn on the GPU), and not streamed yet.
+
+Each choice carries a non-standard `confidence`: the entropy (nats) of the distributions its tokens were drawn from, as `entropy_mean`, `entropy_tail` (the last 256 tokens) and `entropy_worst` (the highest mean over 256 consecutive tokens); lower is more confident. With `"vote": "boxed"` the response also has `vote`: the answer among the choices' last `\boxed{}` with the most weight, each choice weighing exp(−3 · `entropy_tail`), with the counts and weights.
+
+What it buys (IDEAS.md, "Confidence-weighted voting"): on the 18 AIME 2025/2026 problems the model missed at least once, a majority over 8 samples got 10.1 right against 7.1 for one sample; on 24 new problems, 19.0 against 18.0 (the model was right every time or never on most of them). Weighting by the final confidence helped on AIME and not on the new problems, where wrong answers often ended confident; the gentle weight above never did worse than a plain majority.
 
 ### The log
 

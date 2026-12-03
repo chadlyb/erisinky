@@ -79,6 +79,18 @@ type GenParams struct {
 	MinP      float64 // 0: off
 	Seed      uint64
 	Budget    int // thinking tokens; 0 = no limit
+	N         int // samples of the prompt (GenerateN); 0 or 1: one
+}
+
+// SampleEnd is the engine's report on one sample of an n > 1 request (its e line).
+type SampleEnd struct {
+	Reason      string // stop | length | cancel | error
+	GenTokens   int
+	ThinkTokens int
+	Seed        uint64  // the n = 1 request with this seed gives the same sample
+	EntMean     float64 // entropy (nats) of the distributions the tokens were drawn from: the mean,
+	EntTail     float64 // the mean over the last 256 tokens (lower: more confident at the end, where the answer is)
+	EntWorst    float64 // and the highest mean over 256 consecutive tokens
 }
 
 // GenResult summarizes one generation.
@@ -205,7 +217,19 @@ func (e *Engine) Close() error {
 // Generate runs one prompt. onToken gets each generated token; returning ErrStop ends the reply, any other error
 // aborts it. If ctx ends (the client went away) the generation stops.
 func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPrefill func(GenResult), onToken func(special bool, b []byte) error) (GenResult, error) {
+	p.N = 1
+	return e.GenerateN(ctx, prompt, p, onPrefill, func(_ int, special bool, b []byte) error { return onToken(special, b) }, nil)
+}
+
+// GenerateN runs p.N samples of the prompt (side by side in the engine). onToken gets each sample's tokens with its index;
+// an ErrStop from it ends that sample's output (the engine may still run it to its end), any other error the request.
+// onSample, if set, gets each sample's end report (n > 1 only). The result has the totals; Reason is stop unless a
+// sample ended otherwise.
+func (e *Engine) GenerateN(ctx context.Context, prompt string, p GenParams, onPrefill func(GenResult), onToken func(i int, special bool, b []byte) error,
+	onSample func(i int, s SampleEnd)) (GenResult, error) {
 	start := time.Now()
+	n := max(p.N, 1)
+	stopped := map[int]bool{}
 	var res GenResult
 	e.mu.Lock()
 	e.open++
@@ -248,8 +272,12 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 		delete(e.calls, id)
 		e.mu.Unlock()
 	}()
-	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d min_p=%s seed=%d budget=%d mark=1 len=%d\n",
-		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, ftoa(p.MinP), p.Seed, p.Budget, len(prompt)) + prompt); err != nil {
+	nf := ""
+	if n > 1 {
+		nf = fmt.Sprintf(" n=%d", n)
+	}
+	if err := e.write(fmt.Sprintf("G id=%s max=%d temp=%s top_p=%s top_k=%d min_p=%s seed=%d budget=%d%s mark=1 len=%d\n",
+		id, p.MaxTokens, ftoa(p.Temp), ftoa(p.TopP), p.TopK, ftoa(p.MinP), p.Seed, p.Budget, nf, len(prompt)) + prompt); err != nil {
 		return res, e.deadErr()
 	}
 
@@ -290,8 +318,17 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			if onPrefill != nil {
 				onPrefill(res)
 			}
-		case "T":
-			if len(f) != 4 || cbErr != nil {
+		case "T", "t":
+			// T ID s|n HEX, or with n > 1: t I ID s|n HEX
+			i := 0
+			if f[0] == "t" {
+				if len(f) < 2 {
+					continue
+				}
+				i, _ = strconv.Atoi(f[1])
+				f = f[1:]
+			}
+			if len(f) != 4 || cbErr != nil || stopped[i] {
 				continue // after a stop or an error, drain the rest
 			}
 			b, err := hex.DecodeString(f[3])
@@ -301,9 +338,32 @@ func (e *Engine) Generate(ctx context.Context, prompt string, p GenParams, onPre
 			if res.First == 0 {
 				res.First = time.Since(start)
 			}
-			if err := onToken(f[2] == "s", b); err != nil {
+			if err := onToken(i, f[2] == "s", b); err != nil {
+				if n > 1 && errors.Is(err, ErrStop) {
+					stopped[i] = true // this sample is done for the client; the others go on
+					continue
+				}
 				cbErr = err
 				cancel()
+			}
+		case "e":
+			if len(f) < 3 {
+				return res, fmt.Errorf("engine: bad sample line %q", line)
+			}
+			i, _ := strconv.Atoi(f[1])
+			kv := fields(f[3:])
+			se := SampleEnd{Reason: f[2]}
+			se.GenTokens, _ = strconv.Atoi(kv["gen"])
+			se.ThinkTokens, _ = strconv.Atoi(kv["think"])
+			se.Seed, _ = strconv.ParseUint(kv["seed"], 10, 64)
+			se.EntMean, _ = strconv.ParseFloat(kv["ent_mean"], 64)
+			se.EntTail, _ = strconv.ParseFloat(kv["ent_tail"], 64)
+			se.EntWorst, _ = strconv.ParseFloat(kv["ent_worst"], 64)
+			if stopped[i] {
+				se.Reason = "stop"
+			}
+			if onSample != nil {
+				onSample(i, se)
 			}
 		case "E":
 			done = true
