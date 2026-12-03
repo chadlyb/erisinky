@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -354,45 +353,35 @@ func (s *Server) chatN(w http.ResponseWriter, r *http.Request, req *chatRequest,
 		"choices": choices, "usage": makeUsage(res),
 	}
 	if req.Vote == "boxed" {
-		out["vote"] = voteBoxed(answers, ends)
+		out["vote"] = voteBoxed(answers)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-// VoteScale weights a choice's vote by exp(-VoteScale * its entropy over the last 256 tokens). Gentle on purpose: on
-// fresh problems the final confidence of wrong answers was often high (IDEAS.md, "Confidence-weighted voting"); at
-// scales up to 3 it never did worse than a plain majority, and on AIME it did better.
-const VoteScale = 3.0
-
-// voteBoxed: the answer with the most weight among the choices that gave a \boxed{} answer.
-func voteBoxed(answers []string, ends []SampleEnd) map[string]any {
-	weight := map[string]float64{}
+// voteBoxed: the answer most choices gave as their last \boxed{} (a tie goes to the one that appears first). A plain count:
+// weighting by the samples' final confidence did worse on 84 problems (IDEAS.md, "Voting and a longer thinking budget").
+func voteBoxed(answers []string) map[string]any {
 	count := map[string]int{}
 	first := map[string]int{}
+	best := ""
 	for i, a := range answers {
 		if a == "" {
 			continue
 		}
-		w := 1.0
-		if t := ends[i].EntTail; t == t { // not NaN
-			w = math.Exp(-VoteScale * t)
-		}
 		if _, ok := first[a]; !ok {
 			first[a] = i
 		}
-		weight[a] += w
 		count[a]++
 	}
-	best, bw := "", -1.0
-	for a, w := range weight {
-		if w > bw || (w == bw && first[a] < first[best]) {
-			best, bw = a, w
+	for a, c := range count {
+		if best == "" || c > count[best] || (c == count[best] && first[a] < first[best]) {
+			best = a
 		}
 	}
 	if best == "" {
 		return map[string]any{"answer": nil, "votes": count}
 	}
-	return map[string]any{"answer": best, "choice": first[best], "votes": count, "weights": weight}
+	return map[string]any{"answer": best, "choice": first[best], "votes": count}
 }
 
 // lastBoxed returns the content of the last \boxed{...} in s (balanced braces), or "".

@@ -109,7 +109,7 @@ func fakeReply(mu *sync.Mutex, id, body string, stop chan struct{}) {
 	say("T 7 s "+fmt.Sprintf("%x", tokEnd), "E stop gen=3 think=0 us=1")
 }
 
-// fakeReplyN: k samples, sample i answering \boxed{42} or \boxed{41} (odd i), with odd samples more confident at the end
+// fakeReplyN: k samples, sample i answering \boxed{42} or \boxed{41} (odd i), with odd samples more confident at the end (the vote ignores it)
 func fakeReplyN(mu *sync.Mutex, id string, k int) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -386,6 +386,14 @@ func TestChatN(t *testing.T) {
 	for _, bad := range []string{`,"n":9`, `,"n":0`, `,"n":2,"top_k":40`, `,"n":2,"stream":true`, `,"n":2,"vote":"sum"`} {
 		if code, _ := post(bad); code != 400 {
 			t.Errorf("%s: %d, want 400", bad, code)
+		}
+	}
+	for _, c := range []struct {
+		in   []string
+		want any
+	}{{[]string{"7", "", "9", "9", "7"}, "7"}, {[]string{"", "5", "6", "6"}, "6"}, {[]string{"", ""}, nil}} {
+		if v := voteBoxed(c.in); v["answer"] != c.want {
+			t.Errorf("voteBoxed(%q): %v, want %v", c.in, v, c.want)
 		}
 	}
 	if b := lastBoxed(`a \boxed{1} b \boxed{\frac{1}{2}} c`); b != `\frac{1}{2}` {
