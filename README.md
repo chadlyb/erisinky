@@ -21,6 +21,14 @@ What changed from upstream, and why: [CHANGES.md](CHANGES.md).
 My changes are Copyright (C) 2026 Rewt. They are free software under the same terms as erisinky: the GNU General Public
 License, version 3 or (at your option) any later version. See [LICENSE](LICENSE) and the License section below.
 
+### Credits
+
+- **Eris** ([Eriskii/erisinky](https://github.com/Eriskii/erisinky)): the engine this builds on.
+- **Rowan:** the one-token prefill fix (upstream pull request 2). **Caleb Jasik:** the device-memory barrier in `last_tg` (upstream pull request 4).
+- **[inky](https://github.com/robotgamedevelopers/inky)** (GPL-3.0): input checks and atomic output in `tools/inkconvert`, zeroing the window K/V scratch, and other fixes. Each commit that took something names the inky commits it came from.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT): the Q6_K reference encoder in `tools/inkconvert/q6k.go` is ported from it; its license notice is in that file. The engine also follows llama.cpp's quantized block layouts.
+- Other projects reviewed, and what was taken or ruled out, are listed in [IDEAS.md](IDEAS.md).
+
 The original README follows.
 
 ## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
