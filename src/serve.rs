@@ -19,8 +19,15 @@
 //!     (error: a GPU command failed or the logits were NaN or infinite; the reply is cut and the engine drops its cached context.
 //!     If the GPU then refuses even a trivial command, the engine exits with status 1)
 //!   `F MESSAGE` for a malformed request
+//!   With n > 1 (several samples of one prompt): `t I ID s|n HEX` per token of sample I (0-based) instead of `T`, and after each
+//!   sample `e I REASON gen=N think=N seed=S ent_mean=X ent_tail=X ent_worst=X`; the `E` line comes last, with the totals and the
+//!   first sample's reason that is not stop (else stop; cancel and error end the request at once). ent_*: the entropy in nats of the distributions the sample's tokens
+//!   were drawn from (softcapped, temperature 1): the mean, the mean over the last 256 tokens, and the highest mean over 256
+//!   consecutive tokens (lower: more confident). The samples are decoded side by side from the prompt's state (`gen_rows`;
+//!   INKSERVE_MULTI_SEQ=1: one after another), and the context stays at the prompt's end. Without DSpark, sample I is the
+//!   reply n=1 gives with seed S, token for token (with DSpark, n=1 decodes speculatively: another random stream).
 //!
-//! Request keys: id (a word, for requests that overlap), max (new tokens), temp, top_p, top_k (0 = off), min_p (0 = off: leave out tokens below min_p times the most likely one's probability), seed, budget (thinking tokens; 0 = off), mark (1: see above).
+//! Request keys: id (a word, for requests that overlap), max (new tokens, per sample), temp, top_p, top_k (0 = off), min_p (0 = off: leave out tokens below min_p times the most likely one's probability), seed, budget (thinking tokens; 0 = off), mark (1: see above), n (samples, 1-8; n > 1 needs GPU sampling: no top_k or top_p).
 //!
 //! Interleaving. Each running request has its own K/V cache, rings and convolution state (`Conv`); changing over swaps the
 //! engine's buffers, with the GPU idle. The running requests take turns: a chunk of prefill, or SLICE of decoding. A new one goes
@@ -49,7 +56,7 @@
 //! speculatively instead (`gen_dspark`): the drafter proposes DEPTH tokens, one verify pass checks them, and standard
 //! speculative sampling keeps the output distribution exact. INKSERVE_DSPARK_DEPTH sets the maximum depth (default 7).
 
-use crate::engine::{DraftCtx, Drafter, Engine, KvBufs, SampArgs, EXT, VERIFY_BATCH};
+use crate::engine::{DraftCtx, Drafter, Engine, KvBufs, Rows, SampArgs, EXT, VERIFY_BATCH};
 use std::rc::Rc;
 use crate::prefix::{add_point, best_point, common, Cache, Kind, Point, State};
 use crate::session::Session;
@@ -75,10 +82,10 @@ const IDLE: Duration = Duration::from_secs(600);
 const FREE_NEW: usize = 25;
 const FREE_IDLE: usize = 15;
 
-struct Req { id: String, max: usize, temp: f32, top_p: f32, top_k: usize, min_p: f32, ban_p1: u32, seed: u64, budget: usize, len: usize, mark: bool }
+struct Req { id: String, max: usize, temp: f32, top_p: f32, top_k: usize, min_p: f32, ban_p1: u32, seed: u64, budget: usize, len: usize, mark: bool, n: usize }
 
 fn parse_req(line: &str) -> Result<Req, String> {
-    let mut r = Req { id: String::new(), max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, ban_p1: 0, seed: 0, budget: 0, len: usize::MAX, mark: false };
+    let mut r = Req { id: String::new(), max: 16384, temp: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, ban_p1: 0, seed: 0, budget: 0, len: usize::MAX, mark: false, n: 1 };
     for kv in line.split_whitespace().skip(1) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad field {kv}"))?;
         let bad = || format!("bad value {kv}");
@@ -93,10 +100,12 @@ fn parse_req(line: &str) -> Result<Req, String> {
             "budget" => r.budget = v.parse().map_err(|_| bad())?,
             "mark" => r.mark = v == "1",
             "len" => r.len = v.parse().map_err(|_| bad())?,
+            "n" => r.n = v.parse().map_err(|_| bad())?,
             _ => return Err(format!("unknown field {k}")),
         }
     }
     if r.len == usize::MAX { return Err("missing len".into()); }
+
     Ok(r)
 }
 
@@ -148,6 +157,47 @@ impl Pick {
     }
 }
 
+/// the most samples one request may ask for
+const MAX_N: usize = 8;
+
+/// the seed of sample i of a request with seed `seed` (sample 0 keeps it)
+fn sample_seed(seed: u64, i: usize) -> u64 {
+    if i == 0 { return seed; }
+    let mut z = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// several samples of one prompt (n > 1): where they start from, and how far they got
+struct Multi {
+    i: usize,                    // the sample running
+    seed: u64,                   // the request's
+    p: usize,                    // the prompt's length: every sample starts here
+    state: State,                // the prompt's conv state and rings
+    logits: Vec<f32>,            // the prompt's last logits
+    ents: Vec<f32>,              // the running sample's entropies
+    gen: usize, think: usize,    // totals of the finished samples
+    reason: Option<&'static str>,
+}
+
+/// one sample of a request decoded in rows (gen_rows)
+struct RowState { seed: u64, alive: bool, gen: usize, think_n: usize, thinking: bool, ents: Vec<f32>, reason: &'static str }
+
+/// gen_rows' progress: the samples, the next position to stream, and the rows while the request is paused
+struct RowsJob { rows: Vec<RowState>, q: usize, started: bool, parked: Option<Rows> }
+
+/// (mean, mean of the last 256, highest mean over 256 consecutive) of a sample's entropies
+fn ent_stats(e: &[f32]) -> (f64, f64, f64) {
+    if e.is_empty() { return (f64::NAN, f64::NAN, f64::NAN); }
+    let w = e.len().min(256);
+    let mean = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64;
+    let mut s: f64 = e[..w].iter().map(|&x| x as f64).sum();
+    let mut worst = s;
+    for i in w..e.len() { s += e[i] as f64 - e[i - w] as f64; worst = worst.max(s); }
+    (mean(e), mean(&e[e.len() - w..]), worst / w as f64)
+}
+
 fn special_id(tk: &Tokenizer, n_vocab: usize, name: &str) -> u32 {
     (0..n_vocab as u32).find(|&i| tk.is_special(i) && tk.decode_bytes(i) == name.as_bytes())
         .unwrap_or_else(|| panic!("control token {name} not in the vocabulary"))
@@ -174,6 +224,8 @@ fn feed(eng: &Engine, sess: &mut Session, toks: &[u32]) {
 fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u32, end: u32, out: &mut impl Write,
                stop: &mut dyn FnMut() -> bool, yields: &mut dyn FnMut() -> bool) -> Option<&'static str> {
     let r = &j.r;
+    let sample = j.multi.as_ref().map(|m| m.i);
+    eng.ent_on.set(sample.is_some());
     let state = eng.max_ctx;                     // spare token slots past the context hold the sampler's state
     let (saved, resumed) = j.chain.map_or(([0u32; 4], false), |s| (s, true));
     eng.set_tokens(state, &saved[..3]);
@@ -201,8 +253,13 @@ fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u
         if eng.bad_logits() { ready = Some(step); break Some("error"); }
         c.sess.n_past = q + 1;
         c.live.push(tok);
+        if let Some(m) = &mut j.multi { m.ents.push(eng.entropy_at(q)); }
         if tok == tk.eos { ready = Some(step); break Some("stop"); }
-        writeln!(out, "{}T {tok} {} {}", j.tag, if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
+        let kind = if tk.is_special(tok) { 's' } else { 'n' };
+        match sample {
+            Some(i) => writeln!(out, "{}t {i} {tok} {kind} {}", j.tag, hex(&tk.decode_bytes(tok))).unwrap(),
+            None => writeln!(out, "{}T {tok} {kind} {}", j.tag, hex(&tk.decode_bytes(tok))).unwrap(),
+        }
         out.flush().unwrap();
         j.gen += 1;
         if tok == think { j.thinking = true; } else if tok == end { j.thinking = false; } else if j.thinking { j.think_n += 1; }
@@ -222,7 +279,101 @@ fn gen_chained(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u
     };
     if let Some(cb) = &ready { cb.waitUntilCompleted(); }
     eng.samp.set(None);
+    eng.ent_on.set(false);
     reason
+}
+
+/// n > 1: the samples decoded side by side, one engine row each (engine/rows.rs), with one step of all live rows in flight
+/// as in `gen_chained`. A row whose sample ends drops out of the next steps. The rows start as copies of the prompt's state,
+/// which they never write: the context stays at the prompt's end (`live` is the prompt), whatever the samples were.
+/// Row i draws with sample_seed(seed, i), so sample i is the n = 1 reply with that seed, token for token.
+fn gen_rows(eng: &Engine, c: &mut Conv, j: &mut Job, tk: &Tokenizer, think: u32, end: u32, out: &mut impl Write,
+            stop: &mut dyn FnMut() -> bool, yields: &mut dyn FnMut() -> bool) -> Option<&'static str> {
+    let r = &j.r;
+    let state = eng.max_ctx;
+    let p = c.sess.n_past;
+    let rj = j.rows.get_or_insert_with(|| {
+        eng.reserve((p + r.max + 2).min(eng.max_ctx), false);
+        RowsJob { rows: (0..r.n).map(|i| RowState { seed: sample_seed(r.seed, i), alive: true, gen: 0, think_n: 0, thinking: false, ents: Vec::new(), reason: "stop" }).collect(),
+                  q: p, started: false, parked: None }
+    });
+    match rj.parked.take() { Some(x) => eng.rows_put(x), None => if !rj.started { eng.rows_begin(r.n); } }
+    eng.ent_on.set(true);
+    let args = |seed: u64| SampArgs { n: eng.n_vocab as u32, seed_lo: seed as u32, seed_hi: (seed >> 32) as u32, think, end, budget: r.budget as u32,
+                                      state: state as u32, temp: r.temp, softcap: eng.softcap, min_p: r.min_p, ban_p1: r.ban_p1, ..Default::default() };
+    let allowed = |gen: usize, q: usize| gen < r.max && q + 2 < eng.max_ctx;
+    let live = |rows: &[RowState], q: usize| -> Vec<(usize, SampArgs)> {
+        rows.iter().enumerate().filter(|(_, x)| x.alive && allowed(x.gen, q)).map(|(i, x)| (i, args(x.seed))).collect()
+    };
+    let commit = |q: usize, rows: &[(usize, SampArgs)]| { let cb = eng.gpu.cmd(); eng.encode_step_rows(&cb, q, rows); cb.commit(); cb };
+    let mut q = rj.q;
+    let mut ready = None;
+    if !rj.started {
+        rj.started = true;
+        for i in 0..r.n { eng.row_set_tokens(i, state, &[0, 0, 0]); }    // a fresh sampler state, as gen_chained's
+        let first = eng.gpu.cmd();
+        eng.encode_sample_rows(&first, q - 1, &live(&rj.rows, q));
+        first.commit();
+        ready = Some(first);
+    }
+    let mut stepping = live(&rj.rows, q);
+    let mut consuming = if stepping.is_empty() { None } else { Some(commit(q, &stepping)) };
+    let reason = loop {
+        if let Some(cb) = &ready { cb.waitUntilCompleted(); }
+        let Some(step) = consuming.take() else { break Some("stop") };
+        let mut cancelled = false;
+        for &(i, _) in &stepping {
+            let x = &mut rj.rows[i];
+            if eng.row_bad_logits(i) { x.alive = false; x.reason = "error"; continue; }
+            let tok = eng.row_token_at(i, q);
+            x.ents.push(eng.row_entropy_at(i, q));
+            if tok == tk.eos { x.alive = false; x.reason = "stop"; continue; }
+            writeln!(out, "{}t {i} {tok} {} {}", j.tag, if tk.is_special(tok) { 's' } else { 'n' }, hex(&tk.decode_bytes(tok))).unwrap();
+            x.gen += 1;
+            if tok == think { x.thinking = true; } else if tok == end { x.thinking = false; } else if x.thinking { x.think_n += 1; }
+            if !allowed(x.gen, q + 1) { x.alive = false; x.reason = "length"; }
+        }
+        out.flush().unwrap();
+        // the e line of every row that just ended
+        for &(i, _) in &stepping {
+            let x = &rj.rows[i];
+            if !x.alive {
+                let (mean, tail, worst) = ent_stats(&x.ents);
+                writeln!(out, "{}e {i} {} gen={} think={} seed={} ent_mean={mean:.4} ent_tail={tail:.4} ent_worst={worst:.4}", j.tag, x.reason, x.gen, x.think_n, x.seed).unwrap();
+            }
+        }
+        out.flush().unwrap();
+        if stop() { cancelled = true; }
+        q += 1;
+        stepping = live(&rj.rows, q);
+        if cancelled { ready = Some(step); break Some("cancel"); }
+        if stepping.is_empty() { ready = Some(step); break Some("done"); }
+        if yields() {
+            step.waitUntilCompleted();
+            rj.q = q;
+            rj.parked = eng.rows_take();
+            eng.ent_on.set(false);
+            return None;
+        }
+        consuming = Some(commit(q, &stepping));
+        ready = Some(step);
+    };
+    if let Some(cb) = &ready { cb.waitUntilCompleted(); }
+    eng.ent_on.set(false);
+    if reason == Some("cancel") {
+        for (i, x) in rj.rows.iter_mut().enumerate().filter(|(_, x)| x.alive) {
+            x.alive = false; x.reason = "cancel";
+            let (mean, tail, worst) = ent_stats(&x.ents);
+            writeln!(out, "{}e {i} cancel gen={} think={} seed={} ent_mean={mean:.4} ent_tail={tail:.4} ent_worst={worst:.4}", j.tag, x.gen, x.think_n, x.seed).unwrap();
+        }
+        out.flush().unwrap();
+    }
+    eng.rows_end();
+    j.gen = rj.rows.iter().map(|x| x.gen).sum();
+    j.think_n = rj.rows.iter().map(|x| x.think_n).sum();
+    if reason == Some("cancel") { return Some("cancel"); }
+    if let Some(x) = rj.rows.iter().find(|x| x.reason == "error") { return Some(x.reason); }
+    Some(rj.rows.iter().map(|x| x.reason).find(|&w| w != "stop").unwrap_or("stop"))
 }
 
 /// DSpark generation: speculative cycles on the GPU (DSPARK.md). Each cycle drafts `depth` tokens after the anchor (the
@@ -533,6 +684,8 @@ struct Job {
     chain: Option<[u32; 4]>,                 // gen_chained's pause: the sampler's state and the next token
     spec: Option<Spec>,                      // gen_dspark's pause
     logits: Option<Vec<f32>>,                // the CPU loop's pause: the logits to sample from
+    multi: Option<Multi>,                    // n > 1, INKSERVE_MULTI_SEQ=1: the samples' common start and progress
+    rows: Option<RowsJob>,                   // n > 1: gen_rows' progress
     pick: Pick,
     gen: usize, think_n: usize, thinking: bool, budget_hit: bool,
     t_prefill: Duration, t_gen: Duration,    // in its own turns
@@ -556,6 +709,7 @@ struct Serve<'a, W: Write> {
     slice: Duration,
     idle: Duration,
     nosplit: bool, gpu_path: bool, prof: bool,
+    multi_seq: bool,                         // INKSERVE_MULTI_SEQ=1: n > 1 one sample after another (the reference for gen_rows)
     out: W,
 }
 
@@ -587,7 +741,7 @@ pub fn run(model: &str, ctx: usize, drafter: &str) {
         nosplit: std::env::var("INKSERVE_DEBUG").as_deref() == Ok("nosplit"),
         // the GPU path covers the default sampling (no top-k / top-p); INKSERVE_CPU_SAMPLE=1 forces the CPU loop
         gpu_path: !eng.tier_on() && std::env::var("INKSERVE_CPU_SAMPLE").is_err(),
-        prof: std::env::var("INKSERVE_PROF").is_ok(), out: std::io::stdout().lock(),
+        prof: std::env::var("INKSERVE_PROF").is_ok(), multi_seq: std::env::var("INKSERVE_MULTI_SEQ").is_ok(), out: std::io::stdout().lock(),
     };
     s.line("", &format!("R ctx={} vocab={} eos={} lanes={lanes}", eng.max_ctx, eng.n_vocab, tk.eos));
     s.serve();
@@ -644,6 +798,9 @@ impl<'a, W: Write> Serve<'a, W> {
         let toks = if r.mark { self.tk.encode_marked(body) } else { Ok(self.tk.encode(&String::from_utf8_lossy(body), true)) };
         let refused = match &toks {
             Err(e) => Some(format!("F {e}")),
+            Ok(_) if !(1..=MAX_N).contains(&r.n) => Some(format!("F n must be 1 to {MAX_N}")),
+            Ok(_) if r.n > 1 && (r.top_k > 0 || r.top_p < 1.0) => Some("F n > 1 needs GPU sampling: no top_k or top_p".into()),
+            Ok(_) if r.n > 1 && self.eng.has_tier() => Some("F n > 1 is not available with --kv-disk".into()),
             Ok(t) if t.is_empty() || t.len() + 2 >= self.eng.max_ctx => Some(format!("P prompt={} cached=0 us=0", t.len())),
             _ => None,
         };
@@ -818,7 +975,7 @@ impl<'a, W: Write> Serve<'a, W> {
         let pick = Pick { state: r.seed ^ 0x9E37_79B9_7F4A_7C15 };
         self.jobs.push_front(Job { tag: tag(&r.id), r, conv: i, toks, cached, from,
                                    waited: format!("wait={} why={why} lane={got} lanes={}", wait.as_micros(), self.convs.len()), begun: t0, at: cached, cuts: cuts.into(), new_head: None, started: false,
-                                   chain: None, spec: None, logits: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
+                                   chain: None, spec: None, logits: None, multi: None, rows: None, pick, gen: 0, think_n: 0, thinking: false, budget_hit: false,
                                    t_prefill: t0.elapsed(), t_gen: Duration::ZERO, t_pick: 0.0, t_feed: 0.0 });
     }
 
@@ -893,6 +1050,38 @@ impl<'a, W: Write> Serve<'a, W> {
         let (lanes, others, slice, t0) = (self.lanes, !self.jobs.is_empty(), self.slice, Instant::now());
         let mut stop = || inbox.borrow_mut().cancelled(&id);
         let mut yields = || lanes > 1 && ((others && t0.elapsed() >= slice) || !inbox.borrow().new.is_empty());
+        if j.r.n > 1 && !self.multi_seq { return gen_rows(eng, c, j, tk, think, end, out, &mut stop, &mut yields); }
+        if j.r.n > 1 {
+            // several samples, one after another, each from the prompt's state (parse_req made sure gpu holds)
+            loop {
+                if j.multi.is_none() {
+                    j.multi = Some(Multi { i: 0, seed: j.r.seed, p: c.sess.n_past, state: State::capture(eng, None), logits: eng.logits().to_vec(),
+                                           ents: Vec::new(), gen: 0, think: 0, reason: None });
+                }
+                let r = gen_chained(eng, c, j, tk, think, end, out, &mut stop, &mut yields)?;     // None: paused
+                let m = j.multi.as_mut().unwrap();
+                let (mean, tail, worst) = ent_stats(&m.ents);
+                writeln!(out, "{}e {} {r} gen={} think={} seed={} ent_mean={mean:.4} ent_tail={tail:.4} ent_worst={worst:.4}", j.tag, m.i, j.gen, j.think_n, j.r.seed).unwrap();
+                out.flush().unwrap();
+                m.gen += j.gen; m.think += j.think_n;
+                if r != "stop" && m.reason.is_none() { m.reason = Some(r); }
+                m.i += 1;
+                if r == "cancel" || r == "error" || m.i == j.r.n {
+                    j.gen = m.gen; j.think_n = m.think;
+                    return Some(if r == "cancel" || r == "error" { r } else { m.reason.unwrap_or("stop") });
+                }
+                // back to the prompt's end for the next sample
+                m.state.apply(eng);
+                eng.set_logits(&m.logits);
+                c.sess.n_past = m.p;
+                c.live.truncate(m.p);
+                if let Some(x) = &c.draft { x.n.set(x.n.get().min(m.p)); }
+                m.ents.clear();
+                j.r.seed = sample_seed(m.seed, m.i);
+                j.chain = None;
+                j.gen = 0; j.think_n = 0; j.thinking = false; j.budget_hit = false;
+            }
+        }
         if let (true, Some(d)) = (gpu, self.dspark.as_ref()) {
             eng.ensure_batch(VERIFY_BATCH);      // the verify pass runs in the batch arena
             let x = c.draft.clone().unwrap();

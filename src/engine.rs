@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
 mod dspark;
+mod rows;
+pub use rows::Rows;
 pub use dspark::{DraftCtx, Drafter};
 
 pub const E: usize = 2304;
@@ -403,6 +405,11 @@ pub struct Engine {
     /// the sampling tail also writes the entropy of each next-token distribution (softcapped, temperature 1) into the ring at
     /// `ar.ent` (`entropy_at`); serve turns it on for requests that report confidence
     pub ent_on: std::cell::Cell<bool>,
+    /// several samples decoded side by side (rows.rs), and the row being encoded (its buffers replace the context's)
+    rows: std::cell::RefCell<Option<Rows>>, row: std::cell::Cell<Option<usize>>,
+    /// rows being encoded together: every dispatch goes out once per row (at its buffers), then one barrier; with each
+    /// row's sampler arguments, and the K/V kind (sliding / full) the layer last bound
+    fan: std::cell::RefCell<Vec<(usize, SampArgs)>>, kv_full_bound: std::cell::Cell<bool>,
     /// set while a verify pass is encoded (encode_verify): small-T kernels, logits for every position
     pub verify: std::cell::Cell<bool>,
     /// DSpark: capture the drafter's target features of every position >= tap_from into the tap ring
@@ -592,7 +599,7 @@ impl Engine {
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), ent_on: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(), taps: std::cell::RefCell::new(tapb), draft: Default::default(), draft_local: Default::default(),
+            last_out: Default::default(), last_mid: Default::default(), samp: Default::default(), ent_on: Default::default(), rows: Default::default(), row: Default::default(), fan: Default::default(), kv_full_bound: Default::default(), verify: Default::default(), taps_on: Default::default(), tap_from: Default::default(), taps: std::cell::RefCell::new(tapb), draft: Default::default(), draft_local: Default::default(),
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -617,7 +624,7 @@ impl Engine {
         ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
     }
     /// bind the K/V buffer a layer's kernels address through buffer 3
-    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    fn bind_kv(&self, e: &Enc, swa: bool) { self.kv_full_bound.set(!swa); if self.bind_row_kv(e, swa) { return; } if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
     /// positions the K/V cache can hold right now
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
@@ -1407,6 +1414,11 @@ impl Engine {
     /// step completes)
     pub fn bad_logits(&self) -> bool { self.token_at(self.max_ctx + 12) != 0 || gpu_failed() }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    /// put saved logits back (a restore: the next draw comes from them)
+    pub fn set_logits(&self, l: &[f32]) {
+        assert_eq!(l.len(), self.n_vocab);
+        unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), (self.act.borrow().contents().as_ptr() as *mut f32).add(self.ar.logits as usize), l.len()); }
+    }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
@@ -1902,7 +1914,8 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs.borrow(), 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1);
+        if !self.bind_row(e) { e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs.borrow(), 0, 4); e.buf(&self.toks, 0, 6); }
         e.buf(&self.ctr, 0, 7);
     }
 
@@ -1919,8 +1932,14 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 { return; }
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
-        e.dispatch(grid, tg);
+        self.dispatch_fan(e, grid, tg);
         e.barrier();
+    }
+    /// one dispatch, or one per fanned row (rows.rs) at that row's buffers
+    fn dispatch_fan(&self, e: &Enc, grid: (usize, usize, usize), tg: usize) {
+        let fan = self.fan.borrow();
+        if fan.is_empty() { e.dispatch(grid, tg); return; }
+        for &(r, _) in fan.iter() { self.bind_fan_row(e, r); e.dispatch(grid, tg); }
     }
     fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) { self.mv_post(e, cls, segs, MvArgs::default()); }
     fn mv_post(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs) {
@@ -1957,7 +1976,7 @@ impl Engine {
         }
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
-        e.dispatch((jobs.len(), t, 1), 768);
+        self.dispatch_fan(e, (jobs.len(), t, 1), 768);
         e.barrier();
     }
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -2042,6 +2061,21 @@ impl Engine {
     }
     /// the logits' argmax -> toks[pos + 1]; with `samp` set, a Gumbel-max draw and the thinking budget's state machine
     fn sample_tail(&self, e: &Enc, pos: usize) {
+        let nfan = self.fan.borrow().len();
+        if nfan == 1 { let s = self.fan.borrow()[0].1; self.samp.set(Some(s)); }
+        if nfan > 1 {
+            // each row with its own sampler arguments
+            let fan = self.fan.replace(Vec::new());
+            let saved = self.samp.get();
+            for &(r, s) in &fan {
+                *self.fan.borrow_mut() = vec![(r, s)];
+                self.samp.set(Some(s));
+                self.sample_tail(e, pos);
+            }
+            self.samp.set(saved);
+            *self.fan.borrow_mut() = fan;
+            return;
+        }
         if self.ent_on.get() { self.encode_entropy(e, pos); }
         let samp = self.samp.get().map(|s| self.minp_pre(e, SampArgs { pos: pos as u32, logits_off: self.ar.logits, ..s }));
         if let Some(s) = &samp { self.go(e, C_ARGMAX, "k_gumbel", s, (self.n_vocab.div_ceil(256), 1, 1), 256); }

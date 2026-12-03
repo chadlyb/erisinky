@@ -747,6 +747,53 @@ fn enttest(o: &Opts) {
     println!("max |gpu - cpu| = {worst:.2e}");
 }
 
+/// dev: decode N rows side by side (engine/rows.rs) from a prompt (-f or -p, padded to INK_RB_CTX tokens), 48 steps,
+/// fanned (one encoding, rows overlapping) and serial (INK_ROWS_SERIAL); prints ms per step and checks the rows' tokens agree
+fn rowbench(o: &Opts) {
+    use engine::SampArgs;
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let mut toks = tk.encode(&o.prompt, true);
+    let want: usize = std::env::var("INK_RB_CTX").map(|v| v.parse().unwrap()).unwrap_or(2048);
+    while toks.len() < want { let t = toks.clone(); toks.extend_from_slice(&t[1..t.len().min(want - toks.len() + 1)]); }
+    toks.truncate(want);
+    let p = toks.len();
+    const STEPS: usize = 48;
+    eng.reserve(p + STEPS + 8, false); eng.ensure_batch(eng.chunk);
+    eng.reset(); eng.set_tokens(0, &toks);
+    let mut q = 0;
+    while q < p { let m = (p - q).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, m, q + m == p, false); cb.commit(); cb.waitUntilCompleted(); q += m; }
+    eng.release_batch();
+    let state = eng.max_ctx;
+    let args = |seed: u64| SampArgs { n: eng.n_vocab as u32, seed_lo: seed as u32, seed_hi: (seed >> 32) as u32, think: u32::MAX, end: u32::MAX,
+                                      state: state as u32, temp: 1.0, softcap: eng.softcap, min_p: 0.05, ..Default::default() };
+    let run = |n: usize, serial: bool| -> (f64, Vec<Vec<u32>>) {
+        if serial { std::env::set_var("INK_ROWS_SERIAL", "1"); } else { std::env::remove_var("INK_ROWS_SERIAL"); }
+        eng.rows_begin(n);
+        for r in 0..n { eng.row_set_tokens(r, state, &[0, 0, 0]); }
+        let rows: Vec<(usize, SampArgs)> = (0..n).map(|r| (r, args(1000 + r as u64))).collect();
+        let cb = eng.gpu.cmd(); eng.encode_sample_rows(&cb, p - 1, &rows); cb.commit(); cb.waitUntilCompleted();
+        let mut ts = Vec::new();
+        for i in 0..STEPS {
+            let cb = eng.gpu.cmd(); eng.encode_step_rows(&cb, p + i, &rows); cb.commit(); cb.waitUntilCompleted();
+            ts.push(cb.GPUEndTime() - cb.GPUStartTime());
+        }
+        let out = (0..n).map(|r| (p..=p + STEPS).map(|i| eng.row_token_at(r, i)).collect()).collect();
+        eng.rows_end();
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (ts[STEPS / 2] * 1e3, out)
+    };
+    let single = { let mut ts = Vec::new(); for i in 0..12 { let cb = eng.step(p - 1 + 0 * i, true, false); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
+                   ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3 };
+    println!("context {p}: plain decode step {single:.2} ms");
+    for n in [1usize, 2, 4, 8] {
+        let (tf, of) = run(n, false);
+        let (tsr, os) = run(n, true);
+        println!("N={n}: fanned {tf:6.2} ms/step ({:.2}x a plain step, {:.2}x throughput) | serial {tsr:6.2} ms | tokens equal: {}",
+                 tf / single, n as f64 * single / tf, of == os);
+    }
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
@@ -758,6 +805,7 @@ fn main() {
         "routes" => routes(&o),
         "vcost" => vcost(&o),
         "enttest" => enttest(&o),
+        "rowbench" => rowbench(&o),
         "prof_pf" => prof_pf(&o),
         "prof_verify" => prof_verify(&o),
         "tapcheck" => tapcheck(&o),
