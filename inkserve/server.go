@@ -565,11 +565,11 @@ func (s *Server) logRequest(res GenResult, err error, start time.Time, g GenPara
 		first = fmt.Sprintf("%.2fs", res.First.Seconds())
 	}
 	s.Log.Printf("prompt=%d cached=%d prefill=%.2fs gen=%d think=%d decode=%.1ftok/s tools=%d total=%.1fs "+
-		"open=%d queue=%.2fs wait=%.2fs why=%s first=%s paused=%.2fs lane=%s lanes=%d from=%s free=%s temp=%s top_p=%s top_k=%d min_p=%s end=%s",
+		"open=%d queue=%.2fs wait=%.2fs why=%s first=%s paused=%.2fs lane=%s lanes=%d from=%s free=%s temp=%s top_p=%s top_k=%d min_p=%s n=%d end=%s",
 		res.PromptTokens, res.CachedTokens, res.Prefill.Seconds(), res.GenTokens, res.ThinkTokens, tps, len(p.ToolCalls),
 		time.Since(start).Seconds(),
 		res.Open, res.Queue.Seconds(), res.Wait.Seconds(), orDash(res.Why), first, res.Paused.Seconds(), orDash(res.Lane), res.Lanes,
-		orDash(res.From), orDash(res.Free), ftoa(g.Temp), ftoa(g.TopP), g.TopK, ftoa(g.MinP), status)
+		orDash(res.From), orDash(res.Free), ftoa(g.Temp), ftoa(g.TopP), g.TopK, ftoa(g.MinP), max(g.N, 1), status)
 	if p.Malformed > 0 {
 		s.Log.Printf("warning: %d tool-call message(s) did not parse; passed on as text", p.Malformed)
 	}

@@ -89,8 +89,8 @@ One line per request, on stderr, with no prompt or reply text. After the time:
 
 | Field | Meaning |
 |---|---|
-| `prompt`, `cached`, `gen`, `think` | tokens: the prompt, how many of them were reused, the reply, its thinking |
-| `prefill`, `decode` | time and speed while it had the GPU |
+| `prompt`, `cached`, `gen`, `think` | tokens: the prompt, how many of them were reused, the reply, its thinking (with `n` > 1: all samples together) |
+| `prefill`, `decode` | time and speed while it had the GPU (with `n` > 1: all samples' tokens per second) |
 | `tools`, `total` | tool calls; time from arrival to the end |
 | `open` | requests there were when it arrived, with it |
 | `queue` | waiting for a slot (all `-lanes` in use) |
@@ -101,6 +101,7 @@ One line per request, on stderr, with no prompt or reply text. After the time:
 | `from` | what it continued from: `live`, a `point` in its lane, a parked `slot`, or `cold` |
 | `free` | the Mac's free memory at its end, in percent |
 | `temp`, `top_p`, `top_k`, `min_p` | its sampling. With top-p below 1 or top-k set, it ran on the CPU |
+| `n` | samples it asked for (decoded side by side) |
 | `end` | `stop`, `length`, `cancel` (the client went away), `context`, or an error |
 
 `-` (or 0): not known, because it ended first. A request that never started has no `lane` or `from`, and its `wait` is only in `total`.
