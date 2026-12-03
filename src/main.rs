@@ -716,6 +716,37 @@ fn vcost(o: &Opts) {
     }
 }
 
+/// dev: the GPU entropy (`ent_on`) against the CPU's, from the same logits, over a prompt and a few greedy steps
+fn enttest(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
+    let tk = Tokenizer::load(&eng.g);
+    let toks = tk.encode(&o.prompt, true);
+    eng.reset(); eng.set_tokens(0, &toks);
+    let n = toks.len();
+    let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, n, true, false); cb.commit(); cb.waitUntilCompleted();
+    eng.ent_on.set(true);
+    let cpu = |l: &[f32]| {
+        let z: Vec<f64> = l.iter().map(|&x| softcap(x, eng.softcap) as f64).collect();
+        let m = z.iter().cloned().fold(f64::MIN, f64::max);
+        let s0: f64 = z.iter().map(|x| (x - m).exp()).sum();
+        let s1: f64 = z.iter().map(|x| (x - m).exp() * (x - m)).sum();
+        s0.ln() - s1 / s0
+    };
+    let mut worst = 0f64;
+    let mut pos = n - 1;
+    for _ in 0..12 {
+        let want = cpu(eng.logits());
+        let cb = eng.gpu.cmd(); eng.encode_sample(&cb, pos); cb.commit(); cb.waitUntilCompleted();
+        let got = eng.entropy_at(pos + 1) as f64;
+        worst = worst.max((got - want).abs());
+        println!("pos {}: gpu {got:.5} cpu {want:.5} tok {}", pos + 1, eng.token_at(pos + 1));
+        pos += 1;
+        let cb = eng.step(pos, true, false); cb.waitUntilCompleted();
+    }
+    println!("max |gpu - cpu| = {worst:.2e}");
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
@@ -726,6 +757,7 @@ fn main() {
         "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
+        "enttest" => enttest(&o),
         "prof_pf" => prof_pf(&o),
         "prof_verify" => prof_verify(&o),
         "tapcheck" => tapcheck(&o),

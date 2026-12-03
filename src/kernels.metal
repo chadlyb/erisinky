@@ -1098,3 +1098,51 @@ kernel void k_sampstate(constant SampArgs & a [[buffer(5)]], device int * toks [
     if (s[0] != 0 && a.budget > 0 && uint(s[1]) >= a.budget) { t = int(a.end); s[2] = 1; toks[a.pos + 1] = t; }
     if (t == int(a.think)) s[0] = 1; else if (t == int(a.end)) s[0] = 0; else if (s[0] != 0) s[1] += 1;
 }
+
+// ---- entropy of the next-token distribution softmax(softcap(l)) (temperature 1), for confidence reports. Each of 128 TGs
+// keeps a running (max m, S0 = sum e^(x-m), S1 = sum e^(x-m) (x-m)) over its tokens; k_ent2 merges the 128 and writes
+// H = ln S0 - S1 / S0. Invalid values are skipped (k_argmax flags them).
+struct EntArgs { uint logits_off, n, part_off, out_off; float softcap; uint pad0, pad1, pad2; };
+struct Ent3 { float m, s0, s1; };
+inline Ent3 ent_merge(Ent3 a, Ent3 b) {
+    if (a.s0 == 0.0f) return b;
+    if (b.s0 == 0.0f) return a;
+    const float M = max(a.m, b.m), fa = exp(a.m - M), fb = exp(b.m - M);
+    return Ent3{ M, fa * a.s0 + fb * b.s0, fa * (a.s1 + (a.m - M) * a.s0) + fb * (b.s1 + (b.m - M) * b.s0) };
+}
+inline Ent3 ent_simd(Ent3 v) {
+    for (ushort o = 16; o > 0; o >>= 1) {
+        Ent3 w = { simd_shuffle_xor(v.m, o), simd_shuffle_xor(v.s0, o), simd_shuffle_xor(v.s1, o) };
+        v = ent_merge(v, w);
+    }
+    return v;
+}
+kernel void k_ent1(device float * A [[buffer(2)]], constant EntArgs & a [[buffer(5)]],
+                   uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
+                   ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tm[32], t0[32], t1[32];
+    Ent3 v = { -INFINITY, 0.0f, 0.0f };
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) {
+        const uint u = ((device const uint *) A)[a.logits_off + i];
+        if (nonfinite(u)) continue;
+        float x = as_type<float>(u);
+        if (a.softcap > 0.0f) x = a.softcap * precise::tanh(x / a.softcap);
+        if (v.s0 == 0.0f) { v = Ent3{ x, 1.0f, 0.0f }; continue; }
+        if (x > v.m) { const float f = exp(v.m - x); v.s1 = f * (v.s1 + (v.m - x) * v.s0); v.s0 = f * v.s0 + 1.0f; v.m = x; }
+        else { const float d = x - v.m, f = exp(d); v.s0 += f; v.s1 += f * d; }
+    }
+    v = ent_simd(v);
+    if (lane == 0) { tm[sg] = v.m; t0[sg] = v.s0; t1[sg] = v.s1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        Ent3 w = { tm[lane], t0[lane], t1[lane] };
+        w = ent_simd(w);
+        if (lane == 0) { A[a.part_off + 3 * tg] = w.m; A[a.part_off + 3 * tg + 1] = w.s0; A[a.part_off + 3 * tg + 2] = w.s1; }
+    }
+}
+kernel void k_ent2(device float * A [[buffer(2)]], constant EntArgs & a [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]]) {
+    Ent3 v = { -INFINITY, 0.0f, 0.0f };
+    for (uint i = lane; i < 128; i += 32) v = ent_merge(v, Ent3{ A[a.part_off + 3 * i], A[a.part_off + 3 * i + 1], A[a.part_off + 3 * i + 2] });
+    v = ent_simd(v);
+    if (lane == 0) A[a.out_off] = v.s0 > 0.0f ? log(v.s0) - v.s1 / v.s0 : NAN;
+}
